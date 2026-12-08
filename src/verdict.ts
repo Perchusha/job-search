@@ -1152,6 +1152,20 @@ let pausedUntil = 0;
 let pauseReason = "";
 let pauseTimer: NodeJS.Timeout | null = null;
 
+/**
+ * A stop met outside the queue — a form's answers (src/form-drafts.ts) ran into
+ * the plan's limit or a lost login. The queue waits it out too, and "send by
+ * itself" reads it from verdictStatus(). True when the error was such a stop.
+ */
+export function noteStop(error: unknown): boolean {
+  if (!(error instanceof QueueStop)) return false;
+  if (error.until > pausedUntil) {
+    pausedUntil = error.until;
+    pauseReason = error.message;
+  }
+  return true;
+}
+
 /** Asks for a verdict on a job. A manual request jumps the queue and clears an earlier failure. */
 export function requestVerdict(key: string, copies: Job[], requested: "auto" | "manual", lane: Lane = "main"): void {
   if (copies.length === 0) return;

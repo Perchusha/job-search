@@ -24,6 +24,8 @@ const PORT = Number(process.env.TEST_PORT ?? 4397);
 const BASE = `http://127.0.0.1:${PORT}`;
 const DIR = mkdtempSync(join(tmpdir(), "job-hunt-auto-"));
 const DB = join(DIR, "jobs.db");
+// What the stand-in for Claude was asked, a line per run.
+const CLAUDE_LOG = join(DIR, "claude.jsonl");
 
 let failures = 0;
 const check = (label, ok, detail = "") => {
@@ -71,6 +73,28 @@ const FORMS = {
   captcha: `${PLAIN}
   <iframe src="/recaptcha/api2/anchor" title="reCAPTCHA" width="304" height="78"></iframe>`,
   thin: `<label>Email <input name="email" type="email" required></label>`,
+  // Two questions of fact nothing here has an answer to: a number in a text box, a choice.
+  facts: `${PLAIN}
+  <label>How many years have you worked with TypeScript? <input name="ts" required></label>
+  <label>Do you have commercial experience with GraphQL?
+    <select name="gql" required><option value="">Choose…</option><option value="no">No</option><option value="yes">Yes</option></select>
+  </label>`,
+  // A question of fact, and a box for a long answer.
+  why: `${PLAIN}
+  <label>How many years have you worked with TypeScript? <input name="ts" required></label>
+  <label for="why">Why do you want to work with us?</label>
+  <textarea id="why" name="why" required></textarea>`,
+  // One that Claude has no honest answer to (the stand-in leaves a NO-DRAFT question empty).
+  unknown: `${PLAIN}
+  <label>How many years have you worked with TypeScript? <input name="ts" required></label>
+  <label>What is your NO-DRAFT clearance level? <input name="level" required></label>`,
+  // A question, and a box that is hers to tick: the form waits whatever Claude would say.
+  ticks: `${PLAIN}
+  <label>How many years have you worked with TypeScript? <input name="ts" required></label>
+  <label><input type="checkbox" name="move" required> I agree to relocate to Berlin within three months</label>`,
+  // Claude is out of its limit (the stand-in says so to a LIMIT-TEST).
+  limit: `${PLAIN}
+  <label>What does LIMIT-TEST mean to you? <input name="limit" required></label>`,
 };
 
 /** The employer's side of each page: /job/<kind>/<id>. Nobody is at the form. */
@@ -143,6 +167,7 @@ function startDashboard() {
       JOBHUNT_BACKGROUND: "0",
       JOBHUNT_CLAUDE: join(process.cwd(), "tests", "fake-claude.mjs"),
       JOBHUNT_CLAUDE_AUTO: "0",
+      FAKE_CLAUDE_LOG: CLAUDE_LOG,
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -222,9 +247,9 @@ async function main() {
 
   const job = (url, company) => ({ url, title: "Senior Frontend Engineer", company, source: "manual", location: "Remote", salary: null, postedAt: null, pay: [] });
   const form = (kind, id, query = "") => `${SITE}/job/${kind}/${id}${query}`;
-  /** One unattended run from start to end: the run as it ended. */
-  const send = async (kind, id, company, url = form(kind, id)) => {
-    const first = startAuto(`test:${id}`, job(url, company), BASE);
+  /** One unattended run from start to end: the run as it ended. `claude`: who answers what nothing else did ("facts", "all"; null nobody). */
+  const send = async (kind, id, company, url = form(kind, id), claude = null) => {
+    const first = startAuto(`test:${id}`, job(url, company), BASE, claude);
     if (!first) return { state: "refused" };
     const deadline = Date.now() + 120_000;
     let run = first;
@@ -346,18 +371,86 @@ async function main() {
   const thin = await send("thin", "thin", "Newsletter Inc");
   check("a page with one box and a Submit is not an application form", thin.state === "waits" && thin.why === "no-form" && got("thin").length === 0, `${thin.state} ${thin.why}`);
 
+  /* ---- wider, when she says so: Claude answers what nothing else did ---- */
+  const claudeRuns = () => {
+    try {
+      return readFileSync(CLAUDE_LOG, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+    } catch {
+      return [];
+    }
+  };
+  check("so far Claude was asked nothing: without the choice no form is its to answer", claudeRuns().length === 0, String(claudeRuns().length));
+
+  const facts = await send("facts", "facts", "Cyberdyne", undefined, "facts");
+  const sentFacts = got("facts")[0] ?? {};
+  check("two questions of fact with no answer anywhere: Claude's answers go in, and the form is sent",
+    facts.state === "applied" && got("facts").length === 1 && /^DRAFT: How many years/.test(sentFacts.ts ?? "") && sentFacts.gql === "yes", `${facts.state} ${facts.why ?? ""} ${JSON.stringify([sentFacts.ts, sentFacts.gql])}`);
+  const asking = claudeRuns().at(-1) ?? { system: "", prompt: "" };
+  check("Claude is told that nobody reads these, to answer only what the CV and profile say, and here facts alone",
+    claudeRuns().length === 1 && asking.system.includes("Nobody reads these answers first") && asking.system.includes("leave answer empty")
+      && asking.system.includes("Only questions of fact are yours here") && !asking.system.includes("The candidate reads them"), asking.system.slice(0, 200));
+  check("it gets the questions as the form asks them, a choice with its options",
+    asking.prompt.includes("How many years have you worked with TypeScript?") && asking.prompt.includes("Do you have commercial experience with GraphQL?") && /Options: .*No \| Yes/.test(asking.prompt),
+    asking.prompt.slice(-300));
+  const cyberdyne = (await funnel()).find((row) => row.company === "Cyberdyne");
+  const wentFacts = JSON.parse(cyberdyne?.sent_answers ?? "[]");
+  check("in the funnel its two answers are marked as Claude's, hers are not, and the note counts them",
+    wentFacts.filter((answer) => answer.by === "claude").map((answer) => answer.label).sort().join("|") === "Do you have commercial experience with GraphQL?|How many years have you worked with TypeScript?"
+      && wentFacts.find((answer) => answer.label === "First name")?.by === undefined && /by=auto claude=2/.test(cyberdyne?.notes ?? "") && facts.drafts === 2,
+    `${cyberdyne?.notes} ${JSON.stringify(wentFacts.filter((answer) => answer.by))} drafts=${facts.drafts}`);
+  const answersKept = (await api("/api/answers")).answers.length;
+  check("what Claude wrote is not kept as her answer", answersKept === 3, String(answersKept));
+
+  const whyFacts = await send("why", "whyfacts", "Tyrell", undefined, "facts");
+  check("\"facts\" and a box for a long answer: that one is hers, so the form waits and Claude is not asked at all",
+    whyFacts.state === "waits" && whyFacts.why === "missing-answers" && whyFacts.left.includes("Why do you want to work with us?") && whyFacts.left.length === 2
+      && got("whyfacts").length === 0 && claudeRuns().length === 1, `${whyFacts.state} ${JSON.stringify(whyFacts.left)} runs=${claudeRuns().length}`);
+
+  const whyAll = await send("why", "whyall", "Weyland", undefined, "all");
+  const sentWhy = got("whyall")[0] ?? {};
+  check("\"everything\": the long answer is Claude's too, and the form goes",
+    whyAll.state === "applied" && /^DRAFT: Why do you want to work with us/.test(sentWhy.why ?? "") && /^DRAFT: How many years/.test(sentWhy.ts ?? "")
+      && claudeRuns().at(-1).system.includes("An open answer tells a story the CV holds") && !claudeRuns().at(-1).system.includes("Only questions of fact are yours here"),
+    `${whyAll.state} ${whyAll.why ?? ""} ${JSON.stringify(sentWhy.why)}`);
+
+  const unknown = await send("unknown", "unknown", "Aperture", undefined, "all");
+  check("a question Claude leaves empty stops the form as before: it waits with that question alone, and nothing is sent",
+    unknown.state === "waits" && unknown.why === "missing-answers" && unknown.left.length === 1 && unknown.left[0] === "What is your NO-DRAFT clearance level?" && got("unknown").length === 0,
+    `${unknown.state} ${JSON.stringify(unknown.left)}`);
+
+  const runsBefore = claudeRuns().length;
+  const ticks = await send("ticks", "ticks", "Massive Dynamic", undefined, "all");
+  check("a box that is hers to tick is not Claude's either: the form waits, and no run of Claude's is spent on its question",
+    ticks.state === "waits" && ticks.left.some((label) => /relocate to Berlin/.test(label)) && got("ticks").length === 0 && claudeRuns().length === runsBefore,
+    `${ticks.state} ${JSON.stringify(ticks.left)} runs=${claudeRuns().length - runsBefore}`);
+
+  const limited = await send("limit", "limit", "Oscorp", undefined, "all");
+  const limitedAttempt = await attemptFor(form("limit", "limit"));
+  check("Claude is out of its limit: nothing is made up, the form waits, and the record says why",
+    limited.state === "waits" && limited.why === "missing-answers" && got("limit").length === 0 && /Claude did not answer: .*limit/i.test(limitedAttempt?.detail ?? ""),
+    `${limited.state} ${limitedAttempt?.detail}`);
+
   /* ---- the record ---- */
   const rows = await funnel();
-  check("two applications went by themselves, and only those", rows.filter((row) => /by=auto/.test(row.notes ?? "")).length === 2 && rows.length === 2,
+  check("four applications went by themselves, and only those", rows.filter((row) => /by=auto/.test(row.notes ?? "")).length === 4 && rows.length === 4,
     JSON.stringify(rows.map((row) => [row.company, row.notes])));
   // The dashboard has no postings here, so switching it on starts nothing: only where it stands is read.
   await api("/api/settings/preferences", { autoSend: true });
   const standing = (await api("/api/apply")).auto;
   check("switched on, the dashboard counts them, and holds everything until she says whether the unconfirmed one went",
-    standing.on === true && standing.sentToday === 2 && standing.perDay === 15 && standing.paused?.why === "unsure" && ["Soylent", "Stark", "Cut Off Co"].includes(standing.paused.company),
+    standing.on === true && standing.sentToday === 4 && standing.perDay === 15 && standing.paused?.why === "unsure" && ["Soylent", "Stark", "Cut Off Co"].includes(standing.paused.company)
+      && standing.cards === "fit" && standing.answers === "mine",
     JSON.stringify(standing));
   for (const url of [form("silent", "silent"), form("stays", "stays"), form("plain", "cutoff")]) await api("/api/attempts", { url, company: "x", title: "x", result: "left", by: "me" });
   check("answered, it goes on", (await api("/api/apply")).auto.paused === null, JSON.stringify((await api("/api/apply")).auto));
+  check("a choice that is not one of them is refused", (await api("/api/settings/preferences", { autoAnswers: "guess" })).error !== undefined
+    && (await api("/api/settings/preferences", { autoCards: "all" })).error !== undefined);
+  await api("/api/settings/preferences", { autoAnswers: "all", autoCards: "check" });
+  const waiting = (await api("/api/apply")).auto;
+  check("with Claude answering and Claude out, nothing is tried: every form would only stop at its questions",
+    waiting.paused?.why === "claude" && /limit/i.test(waiting.paused.reason ?? "") && waiting.answers === "all" && waiting.cards === "check", JSON.stringify(waiting));
+  await api("/api/settings/preferences", { autoAnswers: "mine", autoCards: "fit" });
+  check("with her own answers only, Claude's limit holds nothing", (await api("/api/apply")).auto.paused === null, JSON.stringify((await api("/api/apply")).auto));
   await api("/api/settings/preferences", { autoSend: false });
   check("and off again", (await api("/api/apply")).auto.on === false);
 
@@ -374,10 +467,10 @@ async function main() {
   store.close();
   check("a form she had open in a window and did not send is on record as hers, so nothing sends that card by itself",
     window.state === "left" && tries.length === 1 && tries[0].result === "left" && tries[0].by === "me" && got("window").length === 0, `${window.state} ${JSON.stringify(tries)}`);
-  check("every form that was started is on record once, the two that went included: no card is ever tried twice", tried === 14, String(tried));
+  check("every form that was started is on record once, the four that went included: no card is ever tried twice", tried === 20, String(tried));
 
-  check("none is left marked as still at its form, and the two that went are marked sent",
-    !kinds.some((kind) => kind.result === "started") && kinds.find((kind) => kind.result === "sent")?.n === 2, JSON.stringify(kinds));
+  check("none is left marked as still at its form, and the four that went are marked sent",
+    !kinds.some((kind) => kind.result === "started") && kinds.find((kind) => kind.result === "sent")?.n === 4, JSON.stringify(kinds));
 
   employer.close();
   console.log(failures === 0 ? "\nAll auto checks passed." : `\n${failures} auto check(s) failed.`);

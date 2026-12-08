@@ -84,6 +84,7 @@ import {
   claudeSettings,
   defaultClaudeSettings,
   dropQueued,
+  noteStop,
   openSession,
   queueShown,
   requestVerdict,
@@ -891,7 +892,9 @@ const server = createServer(async (request, response) => {
     /*
      * Asked by scripts/apply.mjs --hold while a form is open. `known`: the
      * answers I gave to these questions on earlier forms. `drafts`: Claude's
-     * drafts for the open questions still empty (~10–30 s). `typed`: what I
+     * drafts for the open questions still empty (~10–30 s); with `unread`
+     * ("facts" or "all") they are for an unattended run, which sends them with
+     * nobody reading (src/form-drafts.ts says what changes). `typed`: what I
      * wrote by hand on the form I just sent, kept for the next one
      * (src/form-answers.ts decides what is kept and how it comes back).
      */
@@ -945,10 +948,13 @@ const server = createServer(async (request, response) => {
       const shown = storedFeed(SEARCH_DEFAULTS.sources).jobs.find((candidate) => jobKey(candidate.url) === key);
       const copies = [...(shown ? [shown] : []), ...(key ? findPostings(key) : [])];
       const title = typeof body["title"] === "string" ? body["title"].trim().slice(0, 300) : "";
+      const unread = body["unread"] === "facts" || body["unread"] === "all" ? body["unread"] : "";
       try {
-        const answers = await draftAnswers(key || `${company}/${title}`, { company: company || copies[0]?.company || "?", title: title || copies[0]?.title || "?" }, copies, questions);
+        const answers = await draftAnswers(key || `${company}/${title}`, { company: company || copies[0]?.company || "?", title: title || copies[0]?.title || "?" }, copies, questions, unread);
         sendJson(response, 200, { answers });
       } catch (error) {
+        // The plan's limit, a lost login: the verdicts wait it out, and so does "send by itself".
+        noteStop(error);
         sendJson(response, 502, { error: error instanceof Error ? error.message : String(error) });
       }
       return;
@@ -1311,7 +1317,7 @@ server.listen(PORT, HOST, () => {
  * what it cannot"), and narrower than that on purpose: a form that goes
  * out unread can carry a letter greeting another company or a wrong answer to
  * a screening question, and the number of forms sent is not what is missing.
- * So:
+ * So, as it comes:
  *
  *   - the card: Claude says "apply" under the current criteria and I have not
  *     called that wrong; the posting is on the Search tab (not hidden, not
@@ -1330,6 +1336,25 @@ server.listen(PORT, HOST, () => {
  *
  * Whatever it does is on record: an application in the funnel with by=auto in
  * its notes and the answers that went, or an attempt with what stopped it.
+ *
+ * The same day I asked for more after all ("let it send wherever it can"): as
+ * it came, nothing qualified — no open card was a clear fit with a form in
+ * reach, and no answer of mine was on record yet. Two choices in Settings →
+ * Forms widen it, each by my hand and neither by default:
+ *
+ *   - autoCards "check": the cards Claude says to check go too, best first
+ *     after the clear fits;
+ *   - autoAnswers "facts" or "all": a required question nothing has answered
+ *     goes to Claude (apply.mjs --auto --claude, src/form-drafts.ts UNREAD),
+ *     which answers from the CV and the profile or leaves it empty, and an
+ *     empty one still stops the form. "facts": a choice, a number, a short
+ *     line. "all": the long texts too. An answer of Claude's is marked as such
+ *     in the funnel and is not kept as mine. While Claude is out (its limit,
+ *     a lost login) nothing is tried: a form would only stop at its questions.
+ *
+ * What neither widens: a CAPTCHA, a code by e-mail, an account, LinkedIn, a
+ * box to tick that is not about my data, pay under the floor, a company I
+ * applied to, a card that was tried or opened once, the pace.
  */
 const AUTO_TICK_MS = Number(process.env["JOBHUNT_AUTO_TICK_MS"] ?? 60_000);
 const AUTO_PAUSE_MS = Number(process.env["JOBHUNT_AUTO_PAUSE_MS"] ?? 45_000);
@@ -1349,29 +1374,36 @@ function autoSentToday(): number {
   return countAutoSent(midnight.toISOString());
 }
 
-/** Why nothing is being sent right now though it is switched on; null when it is at work. */
-function autoPaused(): { why: "unsure" | "limit"; company: string | null } | null {
+/** Why nothing is being sent right now though it is switched on; null when it is at work. `reason`: Claude's own words for "claude". */
+function autoPaused(): { why: "unsure" | "limit" | "claude"; company: string | null; reason?: string } | null {
   const unsure = listOpenAttempts().find((attempt) => attempt.by === "auto" && attempt.result === "unsure");
   if (unsure) return { why: "unsure", company: unsure.company };
-  return autoSentToday() >= AUTO_PER_DAY ? { why: "limit", company: null } : null;
+  if (autoSentToday() >= AUTO_PER_DAY) return { why: "limit", company: null };
+  // Claude answers the open questions and is out: every form would stop at them, and a card is tried once.
+  const claude = verdictStatus();
+  if (preferences().autoAnswers !== "mine" && claude.pausedUntil) return { why: "claude", company: null, reason: claude.pauseReason ?? "" };
+  return null;
 }
 
 function autoCandidates() {
   const views = verdictViews();
   const tried = attemptedKeys();
   const companies = listApplications().map((app) => companyKey(app.company));
+  // "check" in Settings: what Claude says to check goes too. A verdict I corrected goes only if what I said instead goes.
+  const wide = preferences().autoCards === "check";
+  const rank = (key: string) => (views.get(key)?.verdict === "apply" ? 1 : 0);
   return shownJobs()
     .filter(({ job, bucket }) => {
       const view = views.get(job.key);
-      if (!view || view.verdict !== "apply" || view.stale) return false;
-      if (view.feedback && view.feedback.expected !== "apply") return false;
+      if (!view || view.stale || !(view.verdict === "apply" || (wide && view.verdict === "maybe"))) return false;
+      if (view.feedback && !(view.feedback.expected === "apply" || (wide && view.feedback.expected === "maybe"))) return false;
       if (bucket === "needs-you" || !fillable(job.url)) return false;
       if ([job.key, ...(job.aliasKeys ?? [])].some((key) => tried.has(key))) return false;
       if (payVsFloor(job) === "below") return false;
       const company = companyKey(job.company);
       return !companies.some((applied) => sameCompany(company, applied));
     })
-    .sort((a, b) => (views.get(b.job.key)?.score ?? 0) - (views.get(a.job.key)?.score ?? 0));
+    .sort((a, b) => rank(b.job.key) - rank(a.job.key) || (views.get(b.job.key)?.score ?? 0) - (views.get(a.job.key)?.score ?? 0));
 }
 
 function autoTick(): void {
@@ -1385,7 +1417,8 @@ function autoTick(): void {
     const { busy, lastEndedAt } = autoRuns();
     if (busy || Date.now() - lastEndedAt < AUTO_PAUSE_MS || autoPaused()) return;
     const next = candidates.find(({ job }) => !fillBusy(job.key));
-    if (next) startAuto(next.job.key, next.job, `http://127.0.0.1:${PORT}`);
+    const answers = preferences().autoAnswers;
+    if (next) startAuto(next.job.key, next.job, `http://127.0.0.1:${PORT}`, answers === "mine" ? null : answers);
   } catch (error) {
     console.error(`Send by itself failed: ${error instanceof Error ? error.message : error}`);
   }
@@ -1400,6 +1433,8 @@ function autoStatus() {
     queue: on ? autoQueue : [],
     sentToday: on ? autoSentToday() : 0,
     perDay: AUTO_PER_DAY,
+    cards: preferences().autoCards,
+    answers: preferences().autoAnswers,
   };
 }
 
@@ -1413,13 +1448,20 @@ function missingOf(stored: string | null): Array<{ label: string; type?: string;
   }
 }
 
-/** The answers apply.mjs --auto says went into a form: a list of {label, value}, cut to what a form can hold. */
-function sentAnswers(value: unknown): Array<{ label: string; value: string }> | null {
+/**
+ * The answers apply.mjs --auto says went into a form: a list of {label, value}, cut to what a form
+ * can hold. `by: "claude"` marks one Claude wrote and nobody read.
+ */
+function sentAnswers(value: unknown): Array<{ label: string; value: string; by?: "claude" }> | null {
   if (!Array.isArray(value)) return null;
   const answers = (value as Array<Record<string, unknown> | null>)
     .filter((answer) => typeof answer?.["label"] === "string" && typeof answer["value"] === "string")
     .slice(0, 120)
-    .map((answer) => ({ label: (answer?.["label"] as string).slice(0, 400), value: (answer?.["value"] as string).slice(0, 5000) }));
+    .map((answer) => ({
+      label: (answer?.["label"] as string).slice(0, 400),
+      value: (answer?.["value"] as string).slice(0, 5000),
+      ...(answer?.["by"] === "claude" ? { by: "claude" as const } : {}),
+    }));
   return answers.length > 0 ? answers : null;
 }
 

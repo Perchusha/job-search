@@ -35,6 +35,11 @@
  * window and did not send is written down too (by 'me'), so that no card I
  * looked at and left is ever sent behind my back: a card with any attempt is
  * not tried again (dashboard.ts autoTick).
+ *
+ * With Settings → Forms → "A question nothing has answered" on Claude, startAuto()
+ * passes --claude facts|all: the script then asks the dashboard for Claude's
+ * answer to a required question nothing else answered, and sends the form if
+ * Claude had one for each (src/form-drafts.ts says how it is told to answer).
  */
 
 import { spawn } from "node:child_process";
@@ -55,6 +60,8 @@ const KEEP_RUNS = 40;
 const WINDOWS = 3;
 /** An unattended run that takes longer than this is stuck: a page that never loads, a click that hangs. */
 const AUTO_KILL_AFTER_MS = 4 * 60_000;
+/** The same with Claude answering: one run of it may take three minutes, and a form in steps asks at each. */
+const AUTO_CLAUDE_KILL_AFTER_MS = 9 * 60_000;
 
 export type FillState =
   /** The window is opening and the form is being filled. */
@@ -95,7 +102,7 @@ export type FillRun = {
   left: string[];
   /** Questions Claude is drafting an answer for right now. */
   drafting: number;
-  /** Fields holding a draft for me to check. */
+  /** Fields holding a draft for me to check; on an unattended run that ended, the answers of Claude's that went with the form. */
   drafts: number;
   /** Answers of mine kept from this form. */
   learned: number;
@@ -309,6 +316,8 @@ export function startFill(key: string, job: Job, dashboardUrl: string): FillRun 
   const ended = noteAttempt(job, run, "me", "left");
   /** What the script said instead of opening a form, when it did. */
   let refused: string | null = null;
+  /** The record already says how this run ended. */
+  let settled = false;
 
   const byHand = (reason: string) => {
     run.state = "byhand";
@@ -347,8 +356,13 @@ export function startFill(key: string, job: Job, dashboardUrl: string): FillRun 
     if (!result || !alive(run)) return;
     if (result === "applied") run.state = "applied";
     else if (result === "left") run.state = "left";
-    else if (result === "unsure") run.state = "unsure";
-    else {
+    else if (result === "unsure") {
+      run.state = "unsure";
+      // On record with the word itself, not when the script is gone a moment later: "Was it sent?"
+      // must not be lost to a stop in between, and whoever sees the run sees the record say the same.
+      ended({ result: "unsure" });
+      settled = true;
+    } else {
       if (typeof said["reason"] === "string") run.log.push(`${result}: ${said["reason"]}`);
       refused = result;
       byHand(whyByHand(result));
@@ -369,6 +383,7 @@ export function startFill(key: string, job: Job, dashboardUrl: string): FillRun 
     run.slot = null;
     run.endedAt = Date.now();
     // What is on record says how it ended, so that "Was it sent?" is still asked after a restart.
+    if (settled) return;
     if (run.state === "unsure") ended({ result: "unsure" });
     else if (run.state === "byhand" && refused) ended({ result: refused, detail: run.reason });
     else if (run.state === "left") ended({ result: "left" });
@@ -387,16 +402,17 @@ export function startFill(key: string, job: Job, dashboardUrl: string): FillRun 
  * run at a time; null when one is at work, or when this card's form is open in
  * a window. How it ended is on record when it ends: an application in the
  * funnel (the script writes it the moment the page confirms), or an attempt
- * with what stopped it.
+ * with what stopped it. `claude`: who answers a required question nothing
+ * else did — null nobody (the form waits), "facts" or "all" Claude.
  */
-export function startAuto(key: string, job: Job, dashboardUrl: string): FillRun | null {
+export function startAuto(key: string, job: Job, dashboardUrl: string, claude: "facts" | "all" | null = null): FillRun | null {
   if ([...runs.values()].some((run) => alive(run) && (run.mode === "auto" || run.key === key))) return null;
 
   const run = newRun(key, job, "auto");
   const settle = noteAttempt(job, run, "auto", "started");
   const profileDir = join(dirname(resolveDbPath()), "chrome-profile-auto");
   mkdirSync(profileDir, { recursive: true });
-  const child = spawn(process.execPath, scriptArgs(job, key, ["--auto"], profileDir), {
+  const child = spawn(process.execPath, scriptArgs(job, key, claude ? ["--auto", "--claude", claude] : ["--auto"], profileDir), {
     env: { ...process.env, JOBHUNT_URL: dashboardUrl },
     windowsHide: true,
     stdio: ["ignore", "pipe", "pipe"],
@@ -409,10 +425,14 @@ export function startAuto(key: string, job: Job, dashboardUrl: string): FillRun 
   /** The line the script ends with: how it went. */
   const take = (said: Record<string, unknown>) => {
     if (said["event"] === "submit") pressed = true;
+    // Claude is answering this many questions right now (0 again once it has).
+    if (said["event"] === "claude" && typeof said["asking"] === "number") run.drafting = said["asking"];
     const result = text(said["result"]);
     if (!result || ended) return;
     ended = true;
+    run.drafting = 0;
     run.formUrl = text(said["applyUrl"]) ?? run.formUrl;
+    if (Array.isArray(said["sent"])) run.drafts = (said["sent"] as Array<Record<string, unknown> | null>).filter((answer) => answer?.["by"] === "claude").length;
     if (Array.isArray(said["filled"])) run.filled = said["filled"].filter((line) => typeof line === "string" && line.includes(" ← ")).length;
     if (result === "applied") {
       run.state = "applied";
@@ -447,7 +467,7 @@ export function startAuto(key: string, job: Job, dashboardUrl: string): FillRun 
   };
 
   const last = readLines(child, run, take);
-  const timer = setTimeout(() => child.kill(), AUTO_KILL_AFTER_MS);
+  const timer = setTimeout(() => child.kill(), claude ? AUTO_CLAUDE_KILL_AFTER_MS : AUTO_KILL_AFTER_MS);
   let finished = false;
   const finish = () => {
     if (finished) return;

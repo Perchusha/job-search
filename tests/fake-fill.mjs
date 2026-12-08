@@ -13,7 +13,8 @@
  * answers that went), "missing-answers" (with two questions), "unsure", "dies"
  * (Submit announced, then no result at all), or any other result word. A
  * company not named there gets "missing-answers". Each run is also written to
- * FAKE_AUTO_LOG, a line per run, so a test can tell which cards were tried.
+ * FAKE_AUTO_LOG, a line per run, so a test can tell which cards were tried and
+ * whether Claude was to answer (--claude).
  *
  * tests/hold.mjs and tests/auto.mjs run the real script against a real form.
  */
@@ -36,7 +37,8 @@ async function auto() {
   }
   const company = flag("--company") ?? "";
   const plan = plans[company] ?? "missing-answers";
-  if (process.env.FAKE_AUTO_LOG) appendFileSync(process.env.FAKE_AUTO_LOG, `${JSON.stringify({ company, key: flag("--key"), plan })}\n`);
+  const claude = flag("--claude") ?? null;
+  if (process.env.FAKE_AUTO_LOG) appendFileSync(process.env.FAKE_AUTO_LOG, `${JSON.stringify({ company, key: flag("--key"), plan, claude })}\n`);
   const applyUrl = `${args[0]}/application`;
   const filled = ["First name ← Jane", "Last name ← Doe", "Email ← jane.doe@example.com", "Resume/CV ← CV"];
   const sent = [

@@ -487,6 +487,11 @@
   .drawer .k { font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
   .drawer section { display: flex; flex-direction: column; gap: 8px; }
   .drawer section p { margin: 0; font-size: 14px; line-height: 1.5; color: var(--ink-2); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .drawer section p.small { font-size: 12.5px; color: var(--muted); }
+  .drawer ul.went { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 10px; }
+  .drawer ul.went li { display: flex; flex-direction: column; gap: 2px; font-size: 13.5px; line-height: 1.4; }
+  .drawer ul.went small { font-size: 13px; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .drawer em.byclaude { margin-left: 6px; padding: 1px 7px; border-radius: 999px; background: var(--accent-tint); color: var(--accent-ink); font-size: 11px; font-style: normal; font-weight: 600; }
   .drawer .row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; font-size: 13px; color: var(--muted); }
   .timeline { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; }
   .timeline li { position: relative; display: flex; gap: 14px; padding-bottom: 16px; }
@@ -933,9 +938,17 @@
           <p class="lead">{{“Apply” opens the employer's form in a Chrome window of its own with everything known filled in: the profile, your answers from earlier forms, and a draft from Claude for an open question, marked to be read first. Nothing is sent from there: you finish the form and press Submit yourself, and the card moves to the funnel on its own. LinkedIn, boards that take applications only on their own page and sites that want an account open as the posting in the browser, as before.}}</p>
           <div class="setrow"><span>{{Fill in the forms for me}}<small>{{off: “Apply” only opens the posting in the browser, as before}}</small></span>
             <label class="switch"><input type="checkbox" id="pref-fill" aria-label="{{Fill in the forms for me}}"><i></i></label></div>
-          <div class="setrow"><span>{{Send by itself where there is nothing to decide}}<small>{{only “Good fit”, only a form whose every required field has an answer; needs the switch above}}</small></span>
-            <label class="switch"><input type="checkbox" id="pref-auto" aria-label="{{Send by itself where there is nothing to decide}}"><i></i></label></div>
-          <p class="lead">{{Off unless you switch it on. A form goes with nobody reading it first only when Claude calls the posting a fit and every required field has an answer that is a fact. A named field (name, contacts, links, city, pay, notice) is the profile's. A question somebody wrote is answered only the way you answered that very question on a form you sent yourself: a rule's guess goes into no form unread. Nor does a draft from Claude, or a long answer that is not word for word yours; a CAPTCHA, a code sent by e-mail or an account stops it. So does pay under your floor, a company you have applied to before, and any form you have already opened yourself. Whatever does not go waits for you with the questions that were left: “Apply” opens it filled in, and what you send from there is your answer the next time. One form at a time, 15 a day at most; each one sent is in the funnel with the answers that went.}}</p>
+          <div class="setrow"><span>{{Send forms by itself}}<small>{{needs the switch above; the two choices under it say how far it goes}}</small></span>
+            <label class="switch"><input type="checkbox" id="pref-auto" aria-label="{{Send forms by itself}}"><i></i></label></div>
+          <div class="setrow"><span>{{Which cards go by themselves}}<small>{{“Check” is where Claude was not sure: the card says of what}}</small></span>
+            <button type="button" class="select" id="pref-auto-cards" data-select="pref-auto-cards" data-label="{{Which cards go by themselves}}" value="fit" aria-haspopup="listbox" aria-expanded="false"><span class="sv"></span>
+              <svg class="chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg></button></div>
+          <div class="setrow"><span>{{A question nothing has answered}}<small>{{with Claude: it answers from your CV and profile, and nobody reads that before it goes}}</small></span>
+            <button type="button" class="select" id="pref-auto-answers" data-select="pref-auto-answers" data-label="{{A question nothing has answered}}" value="mine" aria-haspopup="listbox" aria-expanded="false"><span class="sv"></span>
+              <svg class="chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg></button></div>
+          <p class="lead">{{Off unless you switch it on. A form then goes with nobody reading it first. As it comes, only where there is nothing to decide: Claude calls the posting a fit, and every required field has an answer that is a fact. A named field (name, contacts, links, city, pay, notice) is the profile's. A question somebody wrote is answered only the way you answered that very question on a form you sent yourself: a rule's guess goes into no form unread.}}</p>
+          <p class="lead">{{The two choices widen that, each on its own. With “Check” the cards Claude was not sure of go too, after the clear fits. With Claude answering, a required question nothing else answered is put to Claude: it answers from your CV and profile and leaves empty what they do not say, and an empty one stops the form as before. “The facts” are a choice, a number, a short line; “everything” adds the long texts (why this role, a project you built). What Claude wrote is marked in the funnel and is not kept as your answer.}}</p>
+          <p class="lead">{{Whatever is chosen, these stop a form: a CAPTCHA, a code sent by e-mail, an account, LinkedIn, a box to tick that is not about your data. Pay under your floor, a company you have applied to before and a form you have already opened yourself are not tried at all. Whatever does not go waits for you with the questions that were left: “Apply” opens it filled in, and what you send from there is your answer the next time. One form at a time, 15 a day at most; each one sent is in the funnel with the answers that went.}}</p>
           <h4 class="sub">{{Answers kept from your forms}}</h4>
           <p class="lead">{{What you typed by hand into a form you sent, and the questions the app answered there that you read and sent as they were. The same question on the next form comes answered: a short fact or a choice as it is, a longer answer as a draft to read. What you wrote to one company about itself goes into no other form; Claude only gets it as a sample of how you write. Name and contacts, pay, dates, consents and passwords are not kept.}}</p>
           <p class="stat" id="ans-stat"></p>
@@ -1038,6 +1051,8 @@ const SELECT_OPTIONS = {
   "cl-effort": [["low", t("low")], ["medium", t("medium")], ["high", t("high")]],
   "cl-rejudge": [["all", t("all cards")], ["active", t("only Good fit and Check")], ["none", t("nothing, new ones only")]],
   "pref-polish": [["A2", "A2"], ["B1", "B1"], ["B2", "B2"], ["C1", t("C1 and above")]],
+  "pref-auto-cards": [["fit", t("only “Good fit”")], ["check", t("“Good fit” and “Check”")]],
+  "pref-auto-answers": [["mine", t("waits for me")], ["facts", t("Claude answers the facts")], ["all", t("Claude answers everything")]],
   "pref-memory": [["0", t("always")], ["30", t("30 days")], ["60", t("60 days")], ["90", t("90 days")], ["180", t("half a year")], ["365", t("a year")]],
   // Each language in its own words, whichever is on.
   language: [["en", "English"], ["ru", "Русский"]],
@@ -1144,7 +1159,7 @@ let fillPoll = null;
 // (an unattended run that did not send, a "Was it sent?" not answered yet).
 let attempts = new Map();
 // "Send by itself" (Settings → Forms), as the server last described it.
-let autoState = { on: false, paused: null, queue: [], sentToday: 0, perDay: 0 };
+let autoState = { on: false, paused: null, queue: [], sentToday: 0, perDay: 0, cards: "fit", answers: "mine" };
 
 const $ = (id) => document.getElementById(id);
 const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (c) =>
@@ -1696,7 +1711,9 @@ function fillBox(job) {
   const head = '<section class="box"><span class="k">' + t("Form") + "</span>";
   if (run.state === "sending") {
     return head + '<span class="name">' + t("Being sent by itself…") + "</span><p>"
-      + t("The form is being filled in the background. It goes only if nothing in it is left to decide; otherwise it waits for you.") + "</p></section>";
+      + t("The form is being filled in the background. It goes only if nothing in it is left to decide; otherwise it waits for you.") + "</p>"
+      + (run.drafting ? '<p class="small">' + esc(tn(run.drafting, "Claude is answering {n} question…", "Claude is answering {n} questions…")) + "</p>" : "")
+      + "</section>";
   }
   if (run.state === "waits") return stoppedBox(run.why, run.left || []);
   if (run.mode === "auto" && run.state === "applied") {
@@ -1793,13 +1810,18 @@ function autoBox() {
   const paused = autoState.paused;
   const now = paused && paused.why === "unsure"
     ? t("Paused: say on its card whether {company}'s form went.", { company: paused.company || "?" })
-    : paused
-      ? t("Today's {n} are sent: the rest go tomorrow.", { n: autoState.perDay })
-      : sending
-        ? t("Now: {company}.", { company: sending.company })
-        : autoState.queue.length
-          ? tn(autoState.queue.length, "{n} card is next in line.", "{n} cards are next in line.")
-          : t("Nothing in line: it takes each new “Good fit” as it comes.");
+    : paused && paused.why === "claude"
+      // Claude answers the open questions and is out: its own words say until when.
+      ? t("Paused, Claude answers the questions: {reason}.", { reason: paused.reason || "Claude" })
+      : paused
+        ? t("Today's {n} are sent: the rest go tomorrow.", { n: autoState.perDay })
+        : sending
+          ? t("Now: {company}.", { company: sending.company })
+          : autoState.queue.length
+            ? tn(autoState.queue.length, "{n} card is next in line.", "{n} cards are next in line.")
+            : autoState.cards === "check"
+              ? t("Nothing in line: it takes each new “Good fit” or “Check” as it comes.")
+              : t("Nothing in line: it takes each new “Good fit” as it comes.");
   return '<section class="box"><span class="k">' + t("Sending by itself") + '</span><span class="name">'
     + tn(autoState.sentToday, "{n} sent today", "{n} sent today") + ", " + tn(waiting, "{n} waits for you", "{n} wait for you") + "</span>"
     + '<p class="small">' + esc(now) + "</p></section>";
@@ -2526,6 +2548,7 @@ function renderDrawer() {
   } catch {
     // a row that does not read has no list
   }
+  const byClaude = went.filter((answer) => answer.by === "claude").length;
   const others = applications.filter((row) => row.id !== a.id && sameCompany(row.company, a.company));
   const inFeed = (lastSearchPayload.jobs || []).filter((job) => !job.dismissed && sameCompany(job.company, a.company));
   const html = '<div class="dhead"><div><h2>' + esc(a.company) + "</h2><p>" + esc(a.title) + "</p>" + (sub ? "<small>" + esc(sub) + "</small>" : "")
@@ -2538,8 +2561,13 @@ function renderDrawer() {
     + (notes || went.length
       ? '<section><span class="k">' + t("What went with the application") + "</span>" + (notes ? "<p>" + esc(notes) + "</p>" : "")
         + (went.length
-          ? '<p class="small">' + t("Sent by itself, nobody read the form first. These answers went:") + "</p><ul>"
-            + went.map((answer) => "<li><span>" + esc(answer.label) + "</span><small>" + esc(answer.value) + "</small></li>").join("") + "</ul>"
+          ? '<p class="small">' + t("Sent by itself, nobody read the form first. These answers went:") + '</p><ul class="went">'
+            + went.map((answer) => "<li><span>" + esc(answer.label) + (answer.by === "claude" ? ' <em class="byclaude">Claude</em>' : "") + "</span><small>"
+              + esc(answer.value) + "</small></li>").join("") + "</ul>"
+            + (byClaude
+              ? '<p class="small">' + esc(tn(byClaude, "{n} of them is Claude's: written for this form from your CV and profile.",
+                "{n} of them are Claude's: written for this form from your CV and profile.")) + "</p>"
+              : "")
           : "")
         + "</section>"
       : "")
@@ -3281,6 +3309,8 @@ function fillPreferences(p) {
   setSelect($("pref-memory"), String(p.memoryDays || 0));
   $("pref-fill").checked = p.fillForms !== false;
   $("pref-auto").checked = p.autoSend === true;
+  setSelect($("pref-auto-cards"), p.autoCards === "check" ? "check" : "fit");
+  setSelect($("pref-auto-answers"), ["facts", "all"].includes(p.autoAnswers) ? p.autoAnswers : "mine");
   const d = p.derived;
   const n = (x) => Math.round(x).toLocaleString(LOCALE);
   const h = (x) => (Math.round(x * 10) / 10).toLocaleString(LOCALE);
@@ -3302,6 +3332,8 @@ function preferencesInput() {
     memoryDays: Number($("pref-memory").value || 0),
     fillForms: $("pref-fill").checked,
     autoSend: $("pref-auto").checked,
+    autoCards: $("pref-auto-cards").value || "fit",
+    autoAnswers: $("pref-auto-answers").value || "mine",
     // Only once the list is drawn: an empty list would read as "every rule on".
     ...(rulesLoaded && ruleBoxes().length > 0
       ? { rulesOff: ruleBoxes().filter((box) => !box.checked).map((box) => box.dataset.rule) }

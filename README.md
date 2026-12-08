@@ -37,7 +37,9 @@ your machine: one SQLite file, no accounts, no cloud, no API keys.
   itself** the forms with nothing in them to decide — a clear fit, every required field a
   fact from your profile or an answer you already gave to that very question, no CAPTCHA —
   one at a time, 15 a day at most, each recorded with the answers that went; everything
-  else waits for you, filled in. Off by default. The same script
+  else waits for you, filled in. Off by default, and two choices beside the switch widen it
+  when you say so: the cards Claude says to check go too, and Claude answers a question
+  nothing else did, from your CV and profile, or leaves it for you. The same script
   (`scripts/apply.mjs`, Playwright) can also submit on its own from the skills; the batch
   runner dry-runs unless told `--submit`.
 

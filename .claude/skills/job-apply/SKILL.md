@@ -88,12 +88,13 @@ the window is open, then one result:
 ## `--auto`: send with nobody reading the form
 
 What the dashboard does by itself once the user has switched on **Settings →
-Forms → Send by itself** (src/apply-runner.ts `startAuto`, one card at a time,
-only for cards Claude calls `apply`). Do not run it by hand for a real posting
-unless the user asks for exactly that: it presses Submit unread.
+Forms → Send forms by itself** (src/apply-runner.ts `startAuto`, one card at a
+time; cards Claude calls `apply`, and `maybe` too if the user chose so there).
+Do not run it by hand for a real posting unless the user asks for exactly
+that: it presses Submit unread.
 
 ```
-node scripts/apply.mjs <postingUrl> --auto --url <postingUrl> --key <jobKey> --company "<co>" --title "<title>"      --source <board> --profile-dir <dir> [--pay ..] [--contract uop|b2b] [--office-ok]
+node scripts/apply.mjs <postingUrl> --auto --url <postingUrl> --key <jobKey> --company "<co>" --title "<title>"      --source <board> --profile-dir <dir> [--pay ..] [--contract uop|b2b] [--office-ok] [--claude facts|all]
 ```
 
 Headless, and stricter than a plain run. A named field ("Phone", "City") is
@@ -105,6 +106,14 @@ from Claude; a tick box only as a consent about data or terms; Greenhouse and
 LinkedIn are not opened at all. It prints `{"event":"submit"}` just before it
 presses Submit, then one result, and records nothing but an application: its
 caller writes down what did not go.
+
+`--claude facts|all` (the user's choice in Settings → Forms, never a default):
+a required question nothing above answered is put to Claude through the
+dashboard's `/api/apply/drafts` with `unread`, under instructions written for
+answers nobody reads (src/form-drafts.ts `UNREAD`): only what the CV and the
+profile say, otherwise empty. `facts` leaves a box for a long answer to the
+user; `all` writes those too. A question Claude leaves empty is still
+`missing-answers`. Its answers are marked `by: "claude"` in `sent`.
 
 | `result` | Meaning |
 | --- | --- |

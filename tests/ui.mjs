@@ -337,9 +337,10 @@ async function main() {
     html.includes('id="rail"') && (html.match(/class="tab[^"]*" data-view=/g) || []).length === 2
       && html.includes('class="railbtn" id="railsettings"') && !html.includes('id="boards"'));
   check("no native select is drawn: each is a button with its options in one shared listbox",
-    !/<select[\s>]/.test(html) && (html.match(/class="select[^"]*" id="[^"]+" data-select=/g) || []).length === 7 && html.includes('id="selpop" role="listbox"'));
-  check("Settings → Forms has both switches, and \"send by itself\" comes switched off",
-    html.includes('id="pref-fill"') && /<input type="checkbox" id="pref-auto" aria-label="Send by itself where there is nothing to decide">/.test(html));
+    !/<select[\s>]/.test(html) && (html.match(/class="select[^"]*" id="[^"]+" data-select=/g) || []).length === 9 && html.includes('id="selpop" role="listbox"'));
+  check("Settings → Forms has both switches, and \"send by itself\" comes switched off, at its narrow end",
+    html.includes('id="pref-fill"') && /<input type="checkbox" id="pref-auto" aria-label="Send forms by itself">/.test(html)
+      && /id="pref-auto-cards" data-select="pref-auto-cards"[^>]* value="fit"/.test(html) && /id="pref-auto-answers" data-select="pref-auto-answers"[^>]* value="mine"/.test(html));
   check("Settings → Claude has the re-judge choice and the criteria history",
     html.includes('id="cl-rejudge"') && html.includes('id="cl-history"'));
   check("every checkbox is drawn: the real input, then its box or switch",
@@ -370,7 +371,7 @@ async function main() {
     "pref-floor", "pref-uop-gross", "pref-uop-b2b", "pref-hours", "pref-derived", "pref-companies", "pref-cities", "pref-polish",
     "rules-list", "rules-freed", "rules-fit",
     "pref-memory", "mem-companies", "mem-roles-stat", "mem-roles", "mem-forgotten", "mem-boards-stat", "mem-boards",
-    "pref-fill", "pref-auto", "ans-stat", "ans-list",
+    "pref-fill", "pref-auto", "pref-auto-cards", "pref-auto-answers", "ans-stat", "ans-list",
     "search-setup", "search-funnel", "search-queries", "search-boards",
     "dock", "side", "sidecol", "scroller", "drawer", "trackerside", "setnav", "setnav-app", "railsettings", "secs",
   ]) registry.set(id, makeEl(id));
@@ -1239,7 +1240,8 @@ async function main() {
   // Two cards I had my hands on: the first posting of this test, and one of these six.
   for (const mine of [fits, mineJob]) await post("/api/attempts", { url: mine.row.url, company: mine.row.company, title: mine.row.title, result: "left", by: "me" });
   writeFileSync(AUTO_PLAN, JSON.stringify({ "Claudeco 31": "applied", "Claudeco 32": "missing-answers", "Claudeco 33": "unsure", "Claudeco 36": "dies" }));
-  const autoRan = () => (existsSync(AUTO_LOG) ? readFileSync(AUTO_LOG, "utf8").trim().split("\n").map((line) => JSON.parse(line).company) : []);
+  const autoRuns = () => (existsSync(AUTO_LOG) ? readFileSync(AUTO_LOG, "utf8").trim().split("\n").map((line) => JSON.parse(line)) : []);
+  const autoRan = () => autoRuns().map((run) => run.company);
   const autoNow = async () => (await (await fetch(`${BASE}/api/apply`)).json()).auto;
   const autoCards = () => ({ jobs: autoJobs.map((p) => ({ ...asCard(p), verdict: verdict(p === maybeJob ? "maybe" : "apply", 90), fill: true })), counts: {}, profile: { hoursOld: 720 } });
   /** What the page's timers would do: read the server's state again and ask after the runs, until `done` or the time is up. */
@@ -1347,10 +1349,73 @@ async function main() {
       && /Submit was pressed, then the run broke off/.test(lastAttempt.detail ?? ""), `${autoRan().join()} / ${JSON.stringify(lastAttempt)}`);
   await pause(1500);
   check("no card is tried twice, and the ones that were mine never", autoRan().length === 4 && (await autoNow()).queue.length === 0, `${autoRan().join()} / ${JSON.stringify(await autoNow())}`);
+  check("so far every run was told to leave the open questions to me", autoRuns().every((run) => run.claude === null), JSON.stringify(autoRuns().map((run) => run.claude)));
+
+  /* ---- wider, by my hand: "Check" cards too, and Claude for a question nothing answered ---- */
+  // The fourth card's fate first, or everything stays held.
+  await post("/api/attempts", { url: lastJob.row.url, company: lastJob.row.company, title: lastJob.row.title, result: "left", by: "me" });
+  await pause(1500);
+  check("answered, and still nothing in line: the \"Check\" card is not its to send", autoRan().length === 4 && (await autoNow()).paused === null && (await autoNow()).queue.length === 0,
+    `${autoRan().join()} / ${JSON.stringify(await autoNow())}`);
+  await page.load();
+  // The page asks after the fourth run once more, as its timer would: it is over.
+  await page.pollFills();
+  page.setPayload({ jobs: [], counts: {}, profile: { hoursOld: 720 } });
+  check("the right column says what it takes: only a clear fit", side().includes("Nothing in line: it takes each new “Good fit” as it comes."), side().replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").slice(0, 300));
+  writeFileSync(AUTO_PLAN, JSON.stringify({ "Claudeco 34": "applied" }));
+  await page.openSettings("forms");
+  check("how far it goes is two choices, both at the narrow end until I move them",
+    registry.get("pref-auto-cards").value === "fit" && registry.get("pref-auto-answers").value === "mine",
+    `${registry.get("pref-auto-cards").value} ${registry.get("pref-auto-answers").value}`);
+  registry.get("pref-auto-cards").value = "check";
+  registry.get("pref-auto-answers").value = "all";
+  await page.saveSettings();
+  page.closeSettings();
+  const widened = (await (await fetch(`${BASE}/api/settings`)).json()).preferences;
+  check("moved and saved", widened.autoCards === "check" && widened.autoAnswers === "all", JSON.stringify([widened.autoCards, widened.autoAnswers]));
+  // Claude ran into its limit earlier in this test (the LIMIT-TEST posting), and it is to answer the questions now.
+  await pause(1500);
+  const heldByClaude = await autoNow();
+  check("with Claude to answer and Claude out of its limit, nothing is tried: the \"Check\" card is in line and waits",
+    heldByClaude.paused?.why === "claude" && /limit/i.test(heldByClaude.paused.reason ?? "") && heldByClaude.queue.join() === maybeJob.key && autoRan().length === 4
+      && heldByClaude.cards === "check" && heldByClaude.answers === "all", `${autoRan().join()} / ${JSON.stringify(heldByClaude)}`);
+  await page.load();
+  page.setPayload({ jobs: [], counts: {}, profile: { hoursOld: 720 } });
+  check("the right column says what holds it, in Claude's own words",
+    /Paused, Claude answers the questions: Claude limit until [0-9:]+\./.test(side()), side().replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").slice(0, 300));
+  // My own answers again: Claude's limit holds nothing then.
+  await page.openSettings("forms");
+  registry.get("pref-auto-answers").value = "mine";
+  await page.saveSettings();
+  page.closeSettings();
+  const fifth = await autoUntil(async () => autoRan().length === 5 && fillState(maybeJob) === "applied");
+  check("with my own answers only, the \"Check\" card goes, and its run leaves the open questions to me",
+    fifth && autoRan().at(-1) === "Claudeco 34" && autoRuns().at(-1).claude === null && autoRuns().at(-1).key === maybeJob.key, JSON.stringify(autoRuns().at(-1)));
+  // An application as a run with Claude answering records it (tests/auto.mjs sends one for real).
+  const checkApp = (await (await post("/api/applications", {
+    url: "https://example.com/claude-test/answered-by-claude", title: "Senior React Engineer", company: "Claudeco 77", source: "manual", notes: "sent: route=test by=auto claude=1",
+    answers: [{ label: "First name", value: "Jane" }, { label: "Have you shipped React to production?", value: "Yes", by: "claude" }, { label: "Odd", value: "x", by: "somebody" }],
+  })).json()).application;
+  await page.load();
+  page.showView("tracker");
+  await clickIn(registry, "rows", { app: String(checkApp?.id) });
+  const claudeDrawer = registry.get("drawer").innerHTML;
+  check("in the funnel the answer Claude wrote is marked as its own, and counted",
+    claudeDrawer.includes('<span>Have you shipped React to production? <em class="byclaude">Claude</em></span><small>Yes</small>')
+      && claudeDrawer.includes("1 of them is Claude&#39;s: written for this form from your CV and profile.") && !claudeDrawer.includes("First name <em") && !claudeDrawer.includes("Odd <em"),
+    claudeDrawer.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").slice(-300));
+  page.onKey(key("Escape"));
+  page.showView("search");
+  page.setPayload({ jobs: [], counts: {}, profile: { hoursOld: 720 } });
+  check("and the right column says it takes both kinds now", side().includes("Nothing in line: it takes each new “Good fit” or “Check” as it comes.") && side().includes("3 sent today"),
+    side().replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").slice(0, 300));
 
   await page.openSettings("forms");
-  check("the switch shows it is on", registry.get("pref-auto").checked === true);
+  check("the switch shows it is on, and the choices where I left them",
+    registry.get("pref-auto").checked === true && registry.get("pref-auto-cards").value === "check" && registry.get("pref-auto-answers").value === "mine");
   registry.get("pref-auto").checked = false;
+  registry.get("pref-auto-cards").value = "fit";
+  registry.get("pref-auto-answers").value = "mine";
   await page.saveSettings();
   page.closeSettings();
   await pause(1200);

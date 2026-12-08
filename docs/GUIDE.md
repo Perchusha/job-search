@@ -453,7 +453,7 @@ is what feeds the response-rate and days-to-response stats. `dropped` is the exc
 | `GET /api/dismissed`                 | Everything currently hidden |
 | `GET /api/stats`                     | Funnel counts + rates                                       |
 | `GET /api/applications`              | All rows, `ghosted` applied                                 |
-| `POST /api/applications`             | `{ url, title, company, source?, location?, salary?, status?, answers? }` → adds as `applied`. `answers`: `[{ label, value }]`, what an unattended run put into the form, kept as `sent_answers` |
+| `POST /api/applications`             | `{ url, title, company, source?, location?, salary?, status?, answers? }` → adds as `applied`. `answers`: `[{ label, value, by? }]`, what an unattended run put into the form, kept as `sent_answers`; `by: "claude"` on an answer Claude wrote |
 | `POST /api/applications/:id/status`  | `{ status, responseAt? }`                                   |
 | `POST /api/verdict`                  | `{ key }` → queue Claude's verdict on a stored job (202)    |
 | `GET /api/verdicts`                  | `?since=<iso>` optional — verdicts made after it, and what the queue is doing |
@@ -470,8 +470,8 @@ is what feeds the response-rate and days-to-response stats. `dropped` is the exc
 | `GET /api/search-setup`              | Settings → Search: the queries with their yield, the boards, the way from stored to shown |
 | `GET /api/memory`                    | Settings → Companies & memory: blocked companies, hides that hide copies, the forgotten, the company boards |
 | `POST /api/apply`                    | `{ key }` → "Apply": the form in a Chrome window, filled and handed over; `{ run }` says how it goes. This computer only |
-| `GET /api/apply`, `/api/apply/<id>`  | The forms open in their windows now and the one being sent unattended (`runs`), with where "send by itself" stands (`auto`: `on`, `paused`, `queue`, `sentToday`, `perDay`) / one run: `mode` (`window`, `auto`), `state` (`starting`, `open`, `applied`, `byhand`, `left`, `unsure`; unattended: `sending`, `waits`), `filled`, `left[]`, `drafts`, `drafting`, `learned`, `reason`, `why` |
-| `POST /api/answers/known`, `/typed`, `POST /api/apply/drafts` | Asked by the form window: my earlier answers to these questions / what I typed on the form I just sent / Claude's drafts for the open ones. This computer only |
+| `GET /api/apply`, `/api/apply/<id>`  | The forms open in their windows now and the one being sent unattended (`runs`), with where "send by itself" stands (`auto`: `on`, `paused`, `queue`, `sentToday`, `perDay`, and how far it goes: `cards`, `answers`) / one run: `mode` (`window`, `auto`), `state` (`starting`, `open`, `applied`, `byhand`, `left`, `unsure`; unattended: `sending`, `waits`), `filled`, `left[]`, `drafts`, `drafting`, `learned`, `reason`, `why` |
+| `POST /api/answers/known`, `/typed`, `POST /api/apply/drafts` | Asked by the form window: my earlier answers to these questions / what I typed on the form I just sent / Claude's drafts for the open ones (`unread: "facts" | "all"` from an unattended run: answers that go with nobody reading them, written under stricter instructions). This computer only |
 | `GET` / `DELETE /api/answers`        | Settings → Forms: the answers kept from my forms / `{ id }` → one taken out |
 | `POST` / `DELETE /api/memory/forget` | `{ kind: "company" \| "hide", key, label? }` → "restore" / "forget"; DELETE takes it back |
 
@@ -945,9 +945,13 @@ about 45 s, port 4398; without Chrome it skips. In `test:ui` the window is a sta
 about two minutes): one with nothing to decide goes and is recorded with its answers; a
 question nobody answered before, a rule's guess, a long answer, a tick box that is not about
 data, a CAPTCHA, a code by e-mail, LinkedIn and a page with one box do not; a form that
-vanishes without a word, or thanks beside a form still there, ends as "was it sent?". Which
-cards are tried at all (only a current "apply", never one with an attempt, one at a time, held
-while a form's fate is unknown) is checked in `test:ui` against the stand-in.
+vanishes without a word, or thanks beside a form still there, ends as "was it sent?". With
+`--claude` the stand-in for Claude answers: two questions of fact go and are marked as
+Claude's in the funnel, a long answer only with "all", and a question Claude leaves empty, a
+box to tick or Claude's limit leave the form waiting. Which cards are tried at all (only a
+current "apply", or a "maybe" too once that is chosen; never one with an attempt, one at a
+time, held while a form's fate is unknown or while Claude is to answer and is out) is checked
+in `test:ui` against the stand-in.
 
 **`test:ui` earns its keep.** It evaluates the script of [src/dashboard.html](../src/dashboard.html)
 as the server serves it — placeholders filled in — and drives the stacks, the card's
@@ -1176,8 +1180,8 @@ not what is missing. So the dashboard sends a form with nobody reading it
 only where there is nothing to decide, and everything else waits for me, filled in.
 
 - **Which cards** (dashboard.ts `autoCandidates`): Claude's verdict is `apply` under the
-  current criteria and I have not marked it wrong ("Check" cards are never sent); the
-  posting is on the Search tab; its form is one the window can reach; its pay is not under
+  current criteria and I have not marked it wrong ("Check" cards are not sent, unless I
+  choose so: see "Wider" below); the posting is on the Search tab; its form is one the window can reach; its pay is not under
   my floor; I have not applied to that company before; and nothing has tried its form yet —
   no earlier unattended run, no skill, and not me: a form I opened in a window and left is
   written down (`attempts.by = 'me'`), and that card is never sent behind my back.
@@ -1189,8 +1193,9 @@ only where there is nothing to decide, and everything else waits for me, filled 
   The exceptions are answers that do not depend on the wording: who I am and where, pay
   and notice, whether I applied here before (the funnel knows), where I heard of the job,
   and "prefer not to say" to a demographic question. A box for a long answer takes my own
-  earlier answer word for word or nothing; Claude's drafts are not used; a tick box is
-  ticked only as a consent about my data or the site's terms.
+  earlier answer word for word or nothing; Claude's drafts are not used (again unless I
+  choose so, below); a tick box is ticked only as a consent about my data or the site's
+  terms.
 - **What stops it**: a CAPTCHA (before Submit or after), an account wall, LinkedIn, a board
   with its own form, and Greenhouse altogether — it e-mails a code to a script's
   application, and pressing Submit only to stop there would send me a code for nothing.
@@ -1209,6 +1214,39 @@ only where there is nothing to decide, and everything else waits for me, filled 
 - It runs headless on a Chrome profile of its own (`~/.job-hunt/chrome-profile-auto`). On
   real employers' forms it is unproven as I write this: the tests send to forms of their
   own, and the first real ones are worth reading in the funnel one by one.
+
+**Wider, by two choices of mine** (the same day; Settings → Forms, under the switch). As it
+came it sent nothing: no open card was a clear fit with a form in reach, and no answer of
+mine was on record yet. I asked for more after all ("let it send wherever it can"). Each
+choice widens one thing, neither is on by default, and nothing else changes with them:
+
+- **Which cards** (`autoCards`): "only Good fit", or "Good fit and Check" — the cards Claude
+  says to check go too, after the clear fits, best first. A verdict I corrected goes only if
+  what I said instead goes.
+- **A question nothing has answered** (`autoAnswers`): "waits for me"; "Claude answers the
+  facts"; "Claude answers everything". With Claude, the run is `apply.mjs --auto --claude
+  facts|all`: a required question that neither the profile nor my own earlier answer covers
+  is put to Claude through `POST /api/apply/drafts` with `unread`, and the form goes if
+  Claude had an answer for each. It is told (src/form-drafts.ts `UNREAD`) that nobody reads
+  the answer: only what the CV and profile say; "Yes" or a number of years only where the
+  CV shows it, and an empty answer, not "No", where it does not; the right to work, visas,
+  relocation and office days only as the profile states them; nothing agreed to on my
+  behalf; and empty wherever that leaves no answer. "facts" is a choice, a number, a short
+  line — a box for a long answer still waits for me; "all" writes those too, by the same
+  3–4 sentence rule as the drafts, and every step, number and reason in the story has to be
+  one the CV or profile states (a shorter answer rather than a rounded-off one). An empty
+  answer stops the form exactly as before.
+  Claude is not asked at all when the form would wait anyway (a box to tick, a file, a
+  date, a field that broke), so no run of it is spent for nothing.
+- What Claude wrote is marked: `by: "claude"` in `sent_answers` (the drawer tags it), and
+  `claude=N` in the application's notes, so replies can later be compared with and without.
+  It is not kept as my answer: only what I send from a window is.
+- While Claude is out (its limit, a lost login — the verdict queue's own pause) and it is
+  to answer, nothing is tried: every form would stop at its questions, and a card is tried
+  once. The right column says so in Claude's words.
+- Neither choice touches a CAPTCHA, a code by e-mail, an account, LinkedIn, a tick box that
+  is not about my data, pay under the floor, a company I applied to, a card tried or opened
+  once, or the pace.
 
 Before that, from 2026-10-26, "Apply" filled no forms at all (the forms the script sent on
 its own had not worked out: 18 attempts in two days ended on an open question, a CAPTCHA

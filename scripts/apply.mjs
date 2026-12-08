@@ -112,7 +112,14 @@ const HOLD = Boolean(flags.hold);
  *   - a tick box or a Yes/No is a consent only when it is about personal data
  *     or the site's terms. "I agree to relocate" is a question, and a required
  *     box nothing here understands is left for the person;
- *   - no cover letter is written, and Claude's drafts are not used at all;
+ *   - no cover letter is written, and Claude's drafts are not used — unless
+ *     the caller says --claude (Settings → Forms, off by default). Then a
+ *     required question nothing above answered is put to Claude through the
+ *     dashboard, told that nobody will read the answer: it answers from the CV
+ *     and the profile or leaves the question empty (src/form-drafts.ts
+ *     UNREAD). "facts": never a box for a long answer. "all": those too. A
+ *     question left empty, a box to tick, a file, a date: the form waits, as
+ *     without --claude (askClaude);
  *   - Greenhouse is not tried: it e-mails a code to a script's application,
  *     and pressing Submit only to leave at that step sends the person a code
  *     for nothing;
@@ -122,7 +129,9 @@ const HOLD = Boolean(flags.hold);
  * did not go (src/apply-runner.ts): this script only prints the result.
  */
 const AUTO = Boolean(flags.auto) && !HOLD;
-/** What went into the form on an --auto run, by field: { label, value } as it was sent. */
+/** --claude facts|all on an --auto run: who answers a required question nothing else did (askClaude). */
+const CLAUDE = AUTO && (flags.claude === "facts" || flags.claude === "all") ? flags.claude : null;
+/** What went into the form on an --auto run, by field: { label, value } as it was sent, `by: "claude"` on one Claude wrote. */
 const SENT = new Map();
 /** Set just before an --auto run presses Submit: a run that breaks off from there on may have sent the form. */
 let submitPressed = false;
@@ -136,7 +145,8 @@ const LONG_FROM_PROFILE = /salary|compensation|remuneration|wynagrodzen|stawk|ex
  * answered to this very question on an earlier form (the dashboard keeps them,
  * src/form-answers.ts), and in a held window Claude's drafts for the open
  * questions. label → { value, mark }: "done" is filled as a fact, "draft" is
- * filled and shown as something to read first.
+ * filled and shown as something to read first. `by: "claude"`: an answer Claude
+ * gave to an --auto --claude run, which goes with nobody reading it.
  */
 const EXACT = new Map();
 /** What a held window did with each field, by fieldKeys() key: { value, mark } — mark "todo" is left to the person. */
@@ -383,8 +393,8 @@ function answerFor(label, control, extra) {
   const exact = EXACT.get(label);
   if (exact && type !== "file" && type !== "checkbox") {
     // The whole option first, so "No" does not pick "No preference".
-    if (isChoice) return { kind: "select", prefer: [new RegExp(`^\\s*${escape(exact.value.trim())}\\s*$`, "i"), new RegExp(escape(exact.value.trim()), "i")], mark: exact.mark };
-    return { kind: "text", value: exact.value, mark: exact.mark };
+    if (isChoice) return { kind: "select", prefer: [new RegExp(`^\\s*${escape(exact.value.trim())}\\s*$`, "i"), new RegExp(escape(exact.value.trim()), "i")], mark: exact.mark, by: exact.by };
+    return { kind: "text", value: exact.value, mark: exact.mark, by: exact.by };
   }
   // Sent unread: a box for a long answer takes only the person's own answer to this question.
   if (AUTO && (tag === "textarea" || control.contenteditable) && !LONG_FROM_PROFILE.test(l)) return null;
@@ -832,7 +842,7 @@ async function fillControls(page, scopeSelector, extra, report, opts = {}) {
       const line = `${label.slice(0, 50) || c.name || c.id} ← ${what}`;
       if (!report.includes(line)) report.push(line);
       // Sent unread: the whole answer is kept, so the funnel can show what went (a file by its name).
-      if (AUTO) SENT.set(fieldKey[at], { label: label || c.name || c.id || "?", value: answer?.kind === "file" ? basename(PROFILE.cvPath) : String(raw ?? what) });
+      if (AUTO) SENT.set(fieldKey[at], { label: label || c.name || c.id || "?", value: answer?.kind === "file" ? basename(PROFILE.cvPath) : String(raw ?? what), ...(answer?.by ? { by: answer.by } : {}) });
       if (!HOLD) return;
       const mark = answer?.mark === "draft" ? "draft" : "done";
       marks.push({ idx, state: mark });
@@ -840,7 +850,8 @@ async function fillControls(page, scopeSelector, extra, report, opts = {}) {
     };
     // A required field nothing here can answer: reported, and in a held window left to the person.
     const lack = (entry) => {
-      missing.push(entry);
+      // `long`: a box for a long answer, whatever its type says (an editable block has none).
+      missing.push(c.tag === "textarea" || c.contenteditable ? { ...entry, long: true } : entry);
       if (!HOLD || ["done", "draft"].includes(PUT.get(fieldKey[at])?.mark)) return;
       marks.push({ idx: c.idx, state: "todo" });
       PUT.set(fieldKey[at], { value: null, mark: "todo", label });
@@ -1328,7 +1339,9 @@ function sentNote(vendor) {
   const cover = flags.cover === "auto" ? "auto" : flags.cover ? "custom" : "none";
   // by=me: the script filled the form and the person read it and sent it (--hold).
   // by=auto: the dashboard sent it by itself, nobody read the form first (--auto).
-  return `sent: cv=${cv} cover=${cover} route=${vendor}${HOLD ? " by=me" : AUTO ? " by=auto" : ""}`;
+  // claude=N: N of its answers were Claude's, written for this form and read by nobody (--auto --claude).
+  const claude = [...SENT.values()].filter((answer) => answer.by === "claude").length;
+  return `sent: cv=${cv} cover=${cover} route=${vendor}${HOLD ? " by=me" : AUTO ? ` by=auto${claude ? ` claude=${claude}` : ""}` : ""}`;
 }
 
 /**
@@ -1936,6 +1949,55 @@ function remember(label, value) {
   log(`remembered: "${label}" → "${value}" (${Object.keys(profile.answers).length} answers in the bank)`);
 }
 
+/** Questions already put to Claude on this run, by label: each is asked once. */
+const CLAUDE_ASKED = new Set();
+/** Why Claude gave nothing, when it was asked and did not answer at all: said with the result. */
+let claudeDown = null;
+
+/**
+ * An --auto --claude run: the required questions nothing answered, put to
+ * Claude through the dashboard. What it answers goes into EXACT marked as
+ * Claude's, for the next pass to fill in. True when there is something new to
+ * fill.
+ *
+ * Claude is not asked at all when one of the missing fields is not a question
+ * it may answer — a box to tick, a file, a date, a field that broke under the
+ * fill, with "facts" a box for a long answer, or one it was asked already and
+ * the form did not take. The form waits for the person then whatever Claude
+ * says, and a run of Claude's would be spent for nothing.
+ */
+async function askClaude(missing) {
+  const mayAsk = (m) => m.label && !m.error && !CLAUDE_ASKED.has(m.label)
+    && !["file", "checkbox", "password", "date"].includes(m.type)
+    && !/password|captcha|verification code|security code/i.test(m.label)
+    && (CLAUDE === "all" || !(m.long || m.type === "textarea"));
+  if (!CLAUDE || missing.length === 0 || missing.length > 12 || !missing.every(mayAsk)) return false;
+  const questions = missing.map((m) => ({ label: m.label, question: m.question || m.label, options: m.options ?? [] }));
+  for (const q of questions) CLAUDE_ASKED.add(q.label);
+  console.log(JSON.stringify({ event: "claude", asking: questions.length }));
+  let got = 0;
+  try {
+    const response = await fetch(DASHBOARD + "/api/apply/drafts", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ key: flags.key ?? "", company: flags.company, title: flags.title, questions, unread: CLAUDE }),
+      signal: AbortSignal.timeout(200_000),
+    });
+    const { answers = {}, error } = await response.json();
+    if (error) claudeDown = String(error).slice(0, 200);
+    for (const [label, text] of Object.entries(answers)) {
+      if (typeof text !== "string" || !text.trim()) continue;
+      EXACT.set(label, { value: text.trim(), mark: "done", by: "claude" });
+      got += 1;
+    }
+  } catch (error) {
+    claudeDown = String(error?.message ?? error).split("\n")[0].slice(0, 200);
+  }
+  console.log(JSON.stringify({ event: "claude", asking: 0 }));
+  log(`claude: ${got} of ${questions.length} answered${claudeDown ? ` (${claudeDown})` : ""}`);
+  return got > 0;
+}
+
 async function main() {
   mkdirSync(USER_DATA, { recursive: true });
   mkdirSync(SHOTS, { recursive: true });
@@ -2085,6 +2147,12 @@ async function main() {
       missing = await fillControls(target, scope, extra, report);
       // Second pass: fields revealed by the first one (CV parse, conditional questions).
       if (missing.length) missing = await fillControls(target, scope, extra, report);
+      // Sent unread with --claude: what is still unanswered is put to Claude and filled in. Again
+      // while that opens new questions ("Yes" → "How many years?"); one Claude left empty ends it.
+      for (let round = 0; round < 3 && missing.length && (await askClaude(missing)); round += 1) {
+        missing = await fillControls(target, scope, extra, report);
+        if (missing.length) missing = await fillControls(target, scope, extra, report);
+      }
       if (missing.length) break;
       // Nothing answered and nothing asked: not a form (LinkedIn's Easy Apply dialog is one, whatever its first step holds).
       if (report.length === 0 && vendor !== "linkedin") break;
@@ -2113,7 +2181,7 @@ async function main() {
 
     if (missing.length) {
       const file = await shot("missing");
-      await emit({ result: "missing-answers", missing, filled: report, screenshot: file }, true);
+      await emit({ result: "missing-answers", missing, filled: report, screenshot: file, ...(claudeDown ? { reason: `Claude did not answer: ${claudeDown}` } : {}) }, true);
       return 2;
     }
     if (unsafe) {

@@ -25,6 +25,14 @@ import { getMeta, setMeta } from "./db.ts";
 
 export type PolishLevel = "A2" | "B1" | "B2" | "C1";
 export type Language = "en" | "ru";
+/** Which cards go by themselves: "fit" is what Claude calls a fit, "check" those and the ones it says to check. */
+export type AutoCards = "fit" | "check";
+/**
+ * What an unattended form does with a required question nothing has answered:
+ * "mine" waits for me; "facts" Claude answers it where the answer is a fact of
+ * my CV or profile (a choice, a number, a short line); "all" long texts too.
+ */
+export type AutoAnswers = "mine" | "facts" | "all";
 
 export type Preferences = {
   /** PLN net a month on B2B: under it published pay is "below the floor". */
@@ -70,11 +78,20 @@ export type Preferences = {
    * switch it on; needs fillForms.
    */
   autoSend: boolean;
+  /**
+   * How far "send by itself" goes, each widened by me in Settings and by
+   * nothing else. The defaults are the narrow ones: only a card Claude calls a
+   * fit, only my own answers.
+   */
+  autoCards: AutoCards;
+  autoAnswers: AutoAnswers;
 };
 
 const KEY = "preferences";
 const LEVELS: PolishLevel[] = ["A2", "B1", "B2", "C1"];
 const LANGUAGES: Language[] = ["en", "ru"];
+const AUTO_CARDS: AutoCards[] = ["fit", "check"];
+const AUTO_ANSWERS: AutoAnswers[] = ["mine", "facts", "all"];
 
 export function defaultPreferences(): Preferences {
   return {
@@ -93,6 +110,8 @@ export function defaultPreferences(): Preferences {
     language: "en",
     fillForms: true,
     autoSend: false,
+    autoCards: "fit",
+    autoAnswers: "mine",
   };
 }
 
@@ -154,6 +173,14 @@ function validated(input: Record<string, unknown>, base: Preferences): Preferenc
   if ("autoSend" in input) {
     if (typeof input["autoSend"] !== "boolean") throw new Error("autoSend must be true or false");
     next.autoSend = input["autoSend"];
+  }
+  if ("autoCards" in input) {
+    if (!AUTO_CARDS.includes(input["autoCards"] as AutoCards)) throw new Error(`autoCards must be one of: ${AUTO_CARDS.join(", ")}`);
+    next.autoCards = input["autoCards"] as AutoCards;
+  }
+  if ("autoAnswers" in input) {
+    if (!AUTO_ANSWERS.includes(input["autoAnswers"] as AutoAnswers)) throw new Error(`autoAnswers must be one of: ${AUTO_ANSWERS.join(", ")}`);
+    next.autoAnswers = input["autoAnswers"] as AutoAnswers;
   }
   if ("rulesOff" in input) {
     // Which ids exist is screening.ts's to say (the server checks before saving); here only the shape.
