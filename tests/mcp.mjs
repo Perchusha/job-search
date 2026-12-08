@@ -101,8 +101,11 @@ async function main() {
   check("no junior/intern titles",
     !jobs.some((job) => JUNIOR_TITLE.test(job.title)),
     jobs.filter((job) => JUNIOR_TITLE.test(job.title)).map((job) => job.title).join("; "));
-  check("ranked best-fit first",
-    jobs[0].fit >= jobs[jobs.length - 1].fit, `${jobs[0].fit} -> ${jobs[jobs.length - 1].fit}`);
+  // Pay under the floor sorts lower whatever the fit (the tool says so): on 2026-12-08 the last of 30
+  // was a fit of 42 below the floor, after a first of 38, and this check failed on the day's postings.
+  const ranked = jobs.filter((job) => !job.belowSalaryFloor);
+  check("ranked best-fit first, pay under the floor aside",
+    ranked.length === 0 || ranked[0].fit >= ranked[ranked.length - 1].fit, `${ranked[0]?.fit} -> ${ranked[ranked.length - 1]?.fit}`);
   check("descriptions kept out of tool output",
     !JSON.stringify(jobs).includes("description"));
 

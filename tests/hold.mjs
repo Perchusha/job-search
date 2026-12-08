@@ -351,6 +351,8 @@ async function main() {
   check("the outlines and the badge are drawn even where the page forbids inline styles and scripts",
     marks.drawn[0] === "solid" && marks.drawn[1] === "fixed" && marks.drawn[2] === "16px", JSON.stringify(marks.drawn));
   check("the window's badge counts them and says who sends", /filled in/.test(marks.badge) && /drafts? to read/.test(marks.badge) && /nothing here presses Submit/.test(marks.badge), marks.badge);
+  // A form on its own says nothing of the posting it is for: several windows open, and she cannot tell them apart.
+  check("and names the posting the form is for: the company and the role", marks.badge.includes("Acme Robotics · Senior Frontend Engineer"), marks.badge);
 
   const funnel = (await api("/api/applications")).applications;
   const applied = funnel.filter((row) => row.company === "Acme Robotics");

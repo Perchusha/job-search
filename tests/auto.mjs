@@ -149,6 +149,14 @@ const employer = createServer((request, response) => {
     response.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end("<!doctype html><title>reCAPTCHA</title><p>I'm not a robot</p>");
     return;
   }
+  // A posting taken down: its page stays, the form is gone, and one line says so.
+  if (section === "job" && kind === "gone") {
+    visited.add(id);
+    response.writeHead(200, { "content-type": "text/html; charset=utf-8" })
+      .end(`<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Senior Frontend Engineer</title></head>
+<body><h1>Senior Frontend Engineer</h1><p>Remote, React and TypeScript.</p><p>This position is no longer active.</p><a href="/jobs">See all open positions</a></body></html>`);
+    return;
+  }
   const fields = section === "job" ? FORMS[kind] : undefined;
   if (fields && id) visited.add(id);
   response.writeHead(fields ? 200 : 404, { "content-type": "text/html; charset=utf-8" }).end(fields ? page(fields) : "not found");
@@ -371,6 +379,12 @@ async function main() {
   const thin = await send("thin", "thin", "Newsletter Inc");
   check("a page with one box and a Submit is not an application form", thin.state === "waits" && thin.why === "no-form" && got("thin").length === 0, `${thin.state} ${thin.why}`);
 
+  const gone = await send("gone", "gone", "Closed Co");
+  const goneRecord = (await api("/api/attempts")).attempts.find((attempt) => attempt.company === "Closed Co");
+  check("a page with no form that says the posting is over: closed, in the page's own words, not a form to look for",
+    gone.state === "waits" && gone.why === "closed" && goneRecord?.result === "closed" && goneRecord.by === "auto" && /^This position is no longer active/.test(goneRecord.detail ?? ""),
+    `${gone.state} ${gone.why} / ${JSON.stringify(goneRecord)}`);
+
   /* ---- wider, when she says so: Claude answers what nothing else did ---- */
   const claudeRuns = () => {
     try {
@@ -441,7 +455,7 @@ async function main() {
     standing.on === true && standing.sentToday === 4 && standing.perDay === 15 && standing.paused?.why === "unsure" && ["Soylent", "Stark", "Cut Off Co"].includes(standing.paused.company)
       && standing.cards === "fit" && standing.answers === "mine",
     JSON.stringify(standing));
-  for (const url of [form("silent", "silent"), form("stays", "stays"), form("plain", "cutoff")]) await api("/api/attempts", { url, company: "x", title: "x", result: "left", by: "me" });
+  for (const url of [form("silent", "silent"), form("stays", "stays"), form("plain", "cutoff")]) await api("/api/attempts", { url, company: "x", title: "x", result: "not-sent", by: "auto" });
   check("answered, it goes on", (await api("/api/apply")).auto.paused === null, JSON.stringify((await api("/api/apply")).auto));
   check("a choice that is not one of them is refused", (await api("/api/settings/preferences", { autoAnswers: "guess" })).error !== undefined
     && (await api("/api/settings/preferences", { autoCards: "all" })).error !== undefined);
@@ -467,7 +481,7 @@ async function main() {
   store.close();
   check("a form she had open in a window and did not send is on record as hers, so nothing sends that card by itself",
     window.state === "left" && tries.length === 1 && tries[0].result === "left" && tries[0].by === "me" && got("window").length === 0, `${window.state} ${JSON.stringify(tries)}`);
-  check("every form that was started is on record once, the four that went included: no card is ever tried twice", tried === 20, String(tried));
+  check("every form that was started is on record once, the four that went included: no card is ever tried twice", tried === 21, String(tried));
 
   check("none is left marked as still at its form, and the four that went are marked sent",
     !kinds.some((kind) => kind.result === "started") && kinds.find((kind) => kind.result === "sent")?.n === 4, JSON.stringify(kinds));

@@ -273,7 +273,11 @@ function feedView(
   // Narrower windows are cut from the stored month before the page limit, so
   // fresh jobs are ranked against each other, as a dedicated search would.
   // Postings with no date stay; the page decides about those.
-  const inWindow = result.jobs.filter((job) => inDateWindow(job, hoursOld ?? SEARCH_DEFAULTS.hoursOld));
+  // A posting whose form waits for me ("Needs you") stays on the page whatever the date chip says:
+  // its card is where I finish it, and a week-old window must not take the card from under an open form.
+  const waitingKeys = new Set(listOpenAttempts().map((attempt) => attempt.job_key));
+  const waits = (job: Job) => waitingKeys.size > 0 && [jobKey(job.url), ...(job.aliasKeys ?? [])].some((key) => waitingKeys.has(key));
+  const inWindow = result.jobs.filter((job) => inDateWindow(job, hoursOld ?? SEARCH_DEFAULTS.hoursOld) || waits(job));
 
   // Read on every request, so dismissals written by the MCP or funnel.mjs
   // while the page is open apply at once.
@@ -305,7 +309,8 @@ function feedView(
   const soft: typeof screened = [];
   const page = screened.filter((row) => {
     if (fitTier(row.job) <= SEARCH_DEFAULTS.maxFitTier) {
-      if (!isShown(row) || views.get(row.job.key)?.verdict === "skip") return true;
+      // What waits for me rides along too: below the cut its card would be nowhere, with its form unsent.
+      if (!isShown(row) || views.get(row.job.key)?.verdict === "skip" || waits(row.job)) return true;
       return shownCount++ < SEARCH_DEFAULTS.limit;
     }
     // The soft lane: never on the page as a rule hit or without a verdict.
@@ -841,9 +846,18 @@ const server = createServer(async (request, response) => {
       return;
     }
 
-    // Open attempts: the "needs you" list on the Search tab, and what a card says of its form.
+    // What waits for me: the "Needs you" stack of the Search tab, and what each of its cards says of its form.
+    // `fill`: "Apply" can open this form in a window here (POST /api/apply needs the stored posting to fill from);
+    // the page asks it for a card the feed no longer holds.
     if (request.method === "GET" && path === "/api/attempts") {
-      sendJson(response, 200, { attempts: listOpenAttempts().map((attempt) => ({ ...attempt, missing: missingOf(attempt.missing) })) });
+      const fillHere = preferences().fillForms && process.env["JOBHUNT_FILL"] !== "0" && fromThisComputer(request);
+      sendJson(response, 200, {
+        attempts: listOpenAttempts().map((attempt) => ({
+          ...attempt,
+          missing: missingOf(attempt.missing),
+          fill: fillHere && fillable(attempt.url) && findPostings(attempt.job_key).length > 0,
+        })),
+      });
       return;
     }
 

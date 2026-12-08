@@ -1208,9 +1208,9 @@ only where there is nothing to decide, and everything else waits for me, filled 
 - **The record**: an application sent this way has `by=auto` in its notes and the answers
   that went (`applications.sent_answers`; the drawer lists them). A form that did not go is
   an attempt by `auto` with what stopped it and the questions left (`attempts.missing`): the
-  card's **Form** box and "Needs you" show them, and "Apply" opens that form in a window
-  with everything else filled in. What I send from there is my answer the next time, so
-  the same question stops fewer forms as I go.
+  card goes to the "Needs you" stack (below), its right column shows them, and "Apply"
+  opens that form in a window with everything else filled in. What I send from there is my
+  answer the next time, so the same question stops fewer forms as I go.
 - It runs headless on a Chrome profile of its own (`~/.job-hunt/chrome-profile-auto`). On
   real employers' forms it is unproven as I write this: the tests send to forms of their
   own, and the first real ones are worth reading in the funnel one by one.
@@ -1247,6 +1247,45 @@ choice widens one thing, neither is on by default, and nothing else changes with
 - Neither choice touches a CAPTCHA, a code by e-mail, an account, LinkedIn, a tick box that
   is not about my data, pay under the floor, a company I applied to, a card tried or opened
   once, or the pace.
+
+**"Needs you" is a stack of cards** (2026-12-08, the same evening). What did not go by
+itself was first a list in the right column, a line a form: the company, the script's own
+word for what stopped it ("a question has no answer"), and a link "open the form". The link
+opened the employer's form in the browser — empty, with nothing on it saying which posting
+it was for, and whatever I sent from there the app never heard of. Five forms were waiting
+like that and I could do nothing with them. Now:
+
+- **A stack of its own**, first in the header and in the note's colour, shown only while
+  something waits (dashboard.html `waitingJobs`). Each waiting form is its posting's card:
+  the title, the company, Claude's verdict, the dock. A question whether a form went comes
+  first, then best by Claude. The date chip and the board filter do not reach here (the
+  server keeps such a posting on the page, dashboard.ts `feedView`); a posting the feed no
+  longer holds gets a stand-in card made of what the attempt knew ("Not in the feed").
+- **The right column says what is left, in words** (`waitingBox`, `waitingWords`): "5
+  questions have no answer" with the questions as the form asks them and what each offers,
+  "A code from an e-mail", "The form did not go" with what the page answered, "Only on the
+  board itself", "The posting is closed". One button under it goes where that can be done:
+  **Open the form** — the fill window, with everything known filled in, for a form a window
+  can take; **Open the page** — my own browser, at the page the run stopped at, where no
+  window can (the board's own form, an account, no form found), and "Add to funnel" records
+  it after; **Hide the posting** for a closed one. The dock's "Apply" does the same. The
+  same box is on the card in whatever stack I meet it.
+- **With no card on screen** the right column lists them (`needsBox`): the company, the
+  role, what is left, each row a click from its card.
+- **What waits** (db.ts `listOpenAttempts`): an unanswered "Was it sent?", else the last
+  thing a run that was not mine said of the form — until the application is in the funnel
+  or the card is hidden. The latest row alone used to decide, and a fill window writes its
+  own row (`left`, by `me`) the moment it opens: "Apply" on a waiting card would have taken
+  it off the list with the form still unsent. A "No" to "Was it sent?" is written as
+  `not-sent` by whoever had pressed Submit, so after an unattended run the card waits on as
+  a form that did not go. `tries` counts the runs that were not mine.
+- **A closed posting is said to be closed** (`apply.mjs` `closedWords`): a page with no
+  form that says so in its own words ("This position is no longer active", "oferta
+  wygasła") ends as `closed` with that sentence, where it used to be `no-form` and a form
+  to go looking for.
+- **The window says which posting it holds**: the badge of a fill window has the company
+  and the role under "Job Hunt". Three windows can be open at once, and an employer's form
+  does not always name the job.
 
 Before that, from 2026-10-26, "Apply" filled no forms at all (the forms the script sent on
 its own had not worked out: 18 attempts in two days ended on an open question, a CAPTCHA

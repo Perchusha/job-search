@@ -1057,7 +1057,7 @@ export type Attempt = {
   by: string | null;
   /** The questions that had no answer, as JSON [{label, type, options}]. */
   missing: string | null;
-  /** How many runs this job has had. */
+  /** How many runs this job has had that were not mine (a window I opened is not a try). */
   tries: number;
 };
 
@@ -1136,23 +1136,42 @@ export function countAutoSent(sinceIso: string): number {
 }
 
 /**
- * The latest attempt per job, for jobs not yet applied to or hidden: what
- * waits for me. Not a form I closed unsent in my own window ('left'): that one
- * I left, and it is kept only so the card is not sent behind my back. Nor an
- * unattended run that is at its form right now ('started') or that sent it
- * ('sent', kept so the card is never sent twice, whatever becomes of the
- * application's row).
+ * What waits for me, one attempt per job, for jobs not yet applied to or
+ * hidden — the "Needs you" stack of the Search tab:
+ *
+ *   - a "was it sent?" nobody has answered ('unsure' as the job's last word,
+ *     whoever pressed Submit);
+ *   - else the last thing a run that was not mine said of the form (an
+ *     unattended run's, a skill's): the questions with no answer, a code, a
+ *     CAPTCHA, a board that takes the application only on its own page.
+ *
+ * It waits until the application is in the funnel or the card is hidden. A
+ * window I opened on it and closed unsent ('left') changes nothing: until
+ * 2026-12-08 the latest row alone decided, so "Apply" on a waiting card took it
+ * off the list the moment its window opened, the form still unsent. A "no" to
+ * "was it sent?" is written as 'not-sent' by whoever had pressed Submit: after
+ * an unattended run the card then waits as a form that did not go; after my own
+ * window it is back to what waited before, if anything did.
+ *
+ * Not listed: a card only I ever opened, an unattended run that is at its form
+ * right now ('started') or that sent it ('sent', kept so the card is never sent
+ * twice, whatever becomes of the application's row). `tries`: the runs that
+ * were not mine.
  */
 export function listOpenAttempts(): Attempt[] {
   return getDb()
     .prepare<[], Attempt>(
-      `SELECT a.*, latest.tries AS tries
+      `SELECT a.*, said.tries AS tries
          FROM attempts a
-         JOIN (SELECT job_key, MAX(id) AS id, COUNT(*) AS tries FROM attempts GROUP BY job_key) latest
-           ON latest.id = a.id
+         JOIN (SELECT job_key,
+                      SUM(CASE WHEN "by" IS NOT 'me' THEN 1 ELSE 0 END) AS tries,
+                      MAX(CASE WHEN result <> 'left' THEN id END) AS last_id,
+                      MAX(CASE WHEN "by" IS NOT 'me' AND result NOT IN ('left', 'started', 'sent') THEN id END) AS run_id
+                 FROM attempts GROUP BY job_key) said
+           ON said.job_key = a.job_key
         WHERE a.job_key NOT IN (SELECT url_key FROM applications WHERE url_key IS NOT NULL)
           AND a.job_key NOT IN (SELECT url_key FROM dismissed WHERE url_key IS NOT NULL)
-          AND a.result NOT IN ('left', 'started', 'sent')
+          AND a.id = CASE WHEN (SELECT result FROM attempts WHERE id = said.last_id) = 'unsure' THEN said.last_id ELSE said.run_id END
         ORDER BY a.id DESC`,
     )
     .all();

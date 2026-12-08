@@ -359,7 +359,7 @@ async function main() {
   const registry = new Map();
   for (const id of [
     "searchcount", "trackercount", "freshness", "searchbtn", "linksbtn", "linksmenu", "searchprogress",
-    "needsyou", "stacks", "progresstext", "progressfill", "claudeline", "filtersbtn", "filterdot", "filters",
+    "stacks", "progresstext", "progressfill", "claudeline", "filtersbtn", "filterdot", "filters",
     "jobsearch", "datefilter", "sourcefilter", "hideApplied", "showDismissed", "dismissedCount", "showRuleHidden",
     "ruleHiddenCount", "jobsort", "queue", "queuemore", "focus", "keyhint", "view-search", "view-tracker",
     "trackertitle", "trackersub", "cards", "funnel", "legend", "applicationcount", "appsearch", "statuspills",
@@ -401,6 +401,7 @@ async function main() {
        get searchResults(){ return searchResults },
        get currentKey(){ return currentKey },
        get stack(){ return stack },
+       get attempts(){ return attempts },
        get decided(){ return decided },
        get hideOpen(){ return hideOpen },
        get claudeStatus(){ return claudeStatus },
@@ -422,21 +423,74 @@ async function main() {
     registry.get("copy-linkedin").classList.contains("is-copied") && registry.get("toast").textContent === "");
   check("the page opens on Search", registry.get("view-search").hidden === false && registry.get("view-tracker").hidden === true);
 
-  /* ---- attempts that need me ---- */
+  /* ---- forms that wait for me: a stack of their own, each as its posting's card ---- */
   await post("/api/attempts", { url: "https://example.com/attempt/1", company: "Omega",
     title: "Senior Frontend Engineer", result: "needs-code", applyUrl: "https://example.com/attempt/1/apply" });
   await post("/api/attempts", { url: "https://example.com/attempt/1", company: "Omega",
-    title: "Senior Frontend Engineer", result: "captcha" });
+    title: "Senior Frontend Engineer", result: "captcha", applyUrl: "https://example.com/attempt/1/apply" });
+  // A window I open on it and close unsent: the form waits as before, and that was not a try.
+  await post("/api/attempts", { url: "https://example.com/attempt/1", company: "Omega", title: "Senior Frontend Engineer", result: "left", by: "me" });
+  const waitingNow = (await (await fetch(`${BASE}/api/attempts`)).json()).attempts;
+  check("the server lists a form that did not go once, as its last run left it: my own closed window changes nothing",
+    waitingNow.length === 1 && waitingNow[0].result === "captcha" && waitingNow[0].tries === 2 && waitingNow[0].fill === false, JSON.stringify(waitingNow));
   await page.load();
-  const needs = registry.get("needsyou");
-  check("an unfinished application is listed under \"needs you\"",
-    needs.hidden === false && needs.innerHTML.includes("Omega") && needs.innerHTML.includes("Needs you: 1"), needs.innerHTML.slice(0, 100));
-  check("only its latest attempt is shown, with the number of tries",
-    needs.innerHTML.includes("captcha") && needs.innerHTML.includes("tries: 2"));
+  page.setPayload({ jobs: [], counts: {}, profile: { hoursOld: 720 } });
+  const waitPills = registry.get("stacks").innerHTML;
+  check("it is a stack of its own, first in the header",
+    waitPills.startsWith('<button type="button" class="pill" data-stack="waiting"') && waitPills.includes('Needs you <span class="n">1</span>'), waitPills.slice(0, 160));
+  const waitHome = registry.get("side").innerHTML;
+  check("with no card on screen the right column names it: the company, the role and what is left to me, a click from its card",
+    waitHome.includes("1 form waits for you") && waitHome.includes('data-wait="example.com/attempt/1"')
+      && waitHome.includes('<b>Omega</b><small>Senior Frontend Engineer</small><small class="why">A CAPTCHA to pass</small>')
+      && waitHome.includes('data-stack-go="waiting"') && !waitHome.includes("<a "),
+    waitHome.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").slice(0, 200));
+  await clickIn(registry, "side", { wait: "example.com/attempt/1" });
+  const waitCard = registry.get("focus").innerHTML;
+  check("the click opens its card in \"Needs you\": the posting by name, also when the feed no longer holds it",
+    page.stack === "waiting" && page.currentKey === "example.com/attempt/1" && waitCard.includes("Not in the feed")
+      && waitCard.includes("<h1>Senior Frontend Engineer</h1>") && waitCard.includes("Omega") && waitCard.includes('href="https://example.com/attempt/1"'),
+    waitCard.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").slice(0, 200));
+  const waitSide = registry.get("side").innerHTML;
+  check("its right column says what is left in plain words, where the button leads, and how many times it was tried",
+    waitSide.includes('<section class="box waits">') && waitSide.includes("Waits for you") && waitSide.includes("A CAPTCHA to pass")
+      && waitSide.includes('data-act="apply">Open the page<') && waitSide.includes("It opens in your browser.") && waitSide.includes("Tried 2 times."),
+    waitSide.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").slice(0, 300));
+  opened.length = 0;
+  await clickIn(registry, "side", { act: "apply" });
+  check("the button opens the page the run stopped at, not the bare posting",
+    opened.length === 1 && opened[0].url === "https://example.com/attempt/1/apply", JSON.stringify(opened));
+  // A posting whose own page says it is over: nothing to fill in, one click to be rid of it.
+  await post("/api/attempts", { url: "https://example.com/attempt/2", company: "Sigma", title: "Senior React Engineer",
+    result: "closed", detail: "This position is no longer active", by: "auto" });
+  await page.load();
+  const waitRows = registry.get("stacks").innerHTML;
+  page.pickStack("waiting");
+  page.pickJob("example.com/attempt/2");
+  const shutSide = registry.get("side").innerHTML;
+  check("a closed posting waits too, and its box quotes the page and offers to hide it, not a form",
+    waitRows.includes('Needs you <span class="n">2</span>') && shutSide.includes("The posting is closed") && shutSide.includes("This position is no longer active")
+      && shutSide.includes('data-act="reason" data-reason="вакансия неактуальна">Hide the posting<') && !shutSide.includes("Open the form"),
+    shutSide.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").slice(0, 300));
+  await clickIn(registry, "side", { act: "reason", reason: "вакансия неактуальна" });
+  const afterShut = (await (await fetch(`${BASE}/api/attempts`)).json()).attempts;
+  check("hidden with that reason, it waits no more, and the next waiting card is up",
+    afterShut.length === 1 && afterShut[0].company === "Omega" && page.decided.get("example.com/attempt/2") === "hidden"
+      && page.currentKey === "example.com/attempt/1" && registry.get("toast").textContent === "Sigma hidden: posting out of date",
+    `${JSON.stringify(afterShut.map((a) => a.company))} / ${page.currentKey} / ${registry.get("toast").textContent}`);
+  page.pickStack("good");
   await post("/api/applications", { url: "https://example.com/attempt/1?utm_source=x", title: "Senior Frontend Engineer", company: "Omega" });
   check("applying to it closes the attempt", (await (await fetch(`${BASE}/api/attempts`)).json()).attempts.length === 0);
+  await page.load();
+  page.setPayload({ jobs: [], counts: {}, profile: { hoursOld: 720 } });
+  check("and the stack is gone from the header with it",
+    !registry.get("stacks").innerHTML.includes('data-stack="waiting"') && !registry.get("side").innerHTML.includes("waits for you"));
+  // Out of the way of the rest: the application, and the attempts that would wait again without it.
   const omega = (await (await fetch(`${BASE}/api/applications`)).json()).applications.find((a) => a.company === "Omega");
-  if (omega) new Database(DB).prepare("DELETE FROM applications WHERE id = ?").run(omega.id);
+  const omegaStore = new Database(DB);
+  if (omega) omegaStore.prepare("DELETE FROM applications WHERE id = ?").run(omega.id);
+  omegaStore.prepare("DELETE FROM attempts WHERE company IN ('Omega', 'Sigma')").run();
+  omegaStore.prepare("DELETE FROM dismissed WHERE url_key = 'example.com/attempt/2'").run();
+  omegaStore.close();
 
   /* ---- Applications ---- */
   await page.load();
@@ -1314,14 +1368,33 @@ async function main() {
   page.setPayload(autoCards());
   page.pickStack("all");
   page.pickJob(asksJob.key);
-  check("what it could not finish waits for me: the card says why and which questions, and \"Apply\" opens the form",
-    side().includes("Not sent by itself") && side().includes("A question has no answer.") && side().includes("Which of our products have you used?")
-      && side().includes("Are you willing to travel twice a year?") && dock().includes('data-act="apply">Apply<') && !page.decided.has(asksJob.key),
+  check("what it could not finish waits for me: the card says what is left and which questions, and one button opens the form",
+    side().includes('<section class="box waits">') && side().includes("2 questions have no answer") && side().includes("Which of our products have you used?")
+      && side().includes("Are you willing to travel twice a year?<small>Yes / No</small>") && side().includes('data-act="apply">Open the form<')
+      && dock().includes('data-act="apply">Apply<') && !page.decided.has(asksJob.key),
     side().replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").slice(0, 300));
-  check("and \"Needs you\" lists it — with the unconfirmed one, without the forms I had open myself",
-    needs.innerHTML.includes("<b>Claudeco 32</b>") && needs.innerHTML.includes("a question has no answer") && needs.innerHTML.includes("<b>Claudeco 33</b>")
-      && needs.innerHTML.includes("no confirmation after Submit") && !needs.innerHTML.includes("Claudeco 23") && !needs.innerHTML.includes("Claudeco 35"),
-    needs.innerHTML.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").slice(0, 400));
+  const waitingNames = () => page.stackJobs("waiting").map((card) => card.company).join();
+  check("and \"Needs you\" holds it with the unconfirmed one, that one first — not the forms I had open myself",
+    stacksHtml().includes('Needs you <span class="n">2</span>') && waitingNames() === "Claudeco 33,Claudeco 32", `${waitingNames()} / ${stacksHtml().slice(0, 140)}`);
+  // Its form in a window from that stack, closed unsent: the card waits as before. (The latest row used to
+  // decide: the window's own 'left' took the card off the list the moment it opened.)
+  writeFileSync(FILL_PLAN, "left");
+  page.pickStack("waiting");
+  page.pickJob(asksJob.key);
+  check("in its own stack the card is the posting itself, with no divider lines between Claude's verdicts",
+    focus().includes("<h1>Senior React Engineer</h1>") && focus().includes("Claudeco 32") && !queue().includes("strip-sep"), queue().slice(0, 200));
+  tabs0 = opened.length;
+  await clickIn(registry, "side", { act: "apply" });
+  check("the box's button opens the form in its window, filled in — not a bare tab",
+    opened.length === tabs0 && fillState(asksJob) === "starting", `${fillState(asksJob)} / ${opened.length - tabs0}`);
+  await followFill(asksJob);
+  await page.load();
+  const askedAgain = (await (await fetch(`${BASE}/api/attempts`)).json()).attempts.find((a) => a.company === "Claudeco 32");
+  check("closed unsent, it waits as before: the same questions on its card, still in \"Needs you\", still one try",
+    fillState(asksJob) === "left" && side().includes("2 questions have no answer") && !side().includes("Closed without sending")
+      && waitingNames() === "Claudeco 33,Claudeco 32" && askedAgain?.result === "missing-answers" && askedAgain.tries === 1 && askedAgain.missing.length === 2,
+    `${fillState(asksJob)} / ${waitingNames()} / ${JSON.stringify(askedAgain)}`);
+  page.pickStack("all");
   page.pickJob(unsureAutoJob.key);
   check("the unconfirmed one asks whether it went",
     side().includes("Was it sent?") && side().includes("It was being sent by itself, and nothing confirmed that it went.") && side().includes('data-fill="sent"') && side().includes('data-fill="drop"'),
@@ -1341,6 +1414,11 @@ async function main() {
   check("\"No, it was not\": the card is mine again, with no question on it, and not in the funnel",
     !side().includes("Was it sent?") && !page.trackedUrls.has(unsureAutoJob.key) && !page.decided.has(unsureAutoJob.key) && dock().includes('data-act="apply">Apply<'),
     side().replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").slice(0, 200));
+  await page.load();
+  const notSent = (await (await fetch(`${BASE}/api/attempts`)).json()).attempts.find((a) => a.company === "Claudeco 33");
+  check("it waits now as a form that did not go, on record as the unattended run's, with a button to its form",
+    notSent?.result === "not-sent" && notSent.by === "auto" && side().includes("The form did not go") && side().includes("You said it was not sent.")
+      && side().includes('data-act="apply">Open the form<'), `${JSON.stringify(notSent)} / ${side().replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").slice(0, 200)}`);
   // The fourth: its run says "pressing Submit" and then dies without a result.
   const fourth = await autoUntil(async () => autoRan().length === 4 && (await autoNow()).paused !== null);
   const lastAttempt = (await (await fetch(`${BASE}/api/attempts`)).json()).attempts.find((a) => a.company === "Claudeco 36");
@@ -1353,7 +1431,7 @@ async function main() {
 
   /* ---- wider, by my hand: "Check" cards too, and Claude for a question nothing answered ---- */
   // The fourth card's fate first, or everything stays held.
-  await post("/api/attempts", { url: lastJob.row.url, company: lastJob.row.company, title: lastJob.row.title, result: "left", by: "me" });
+  await post("/api/attempts", { url: lastJob.row.url, company: lastJob.row.company, title: lastJob.row.title, result: "not-sent", by: "auto" });
   await pause(1500);
   check("answered, and still nothing in line: the \"Check\" card is not its to send", autoRan().length === 4 && (await autoNow()).paused === null && (await autoNow()).queue.length === 0,
     `${autoRan().join()} / ${JSON.stringify(await autoNow())}`);

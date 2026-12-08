@@ -138,7 +138,7 @@ It goes into `answers` in profile.json and is used on every later form
 has confirmed go in the bank; ask when unsure.
 
 Every outcome short of `applied` is recorded as an attempt (the dashboard's
-"needs you" list, `node scripts/funnel.mjs attempts`) until the job is applied
+"Needs you" stack, `node scripts/funnel.mjs attempts`) until the job is applied
 to or hidden — no need to keep a list in the chat.
 
 ## Boards

@@ -1380,8 +1380,8 @@ async function recordInFunnel(args, applyUrl, vendor) {
  * as an attempt in the dashboard (POST /api/attempts). Those used to exist only
  * in the chat report: on 2026-10-13 about 30 roles were attempted, 12 were
  * applied to, and 9 were left neither applied to nor hidden, with nothing on
- * record but screenshot file names. The dashboard lists open attempts as
- * "needs you". Never writes anything else to stdout.
+ * record but screenshot file names. The dashboard shows open attempts as the
+ * "Needs you" stack. Never writes anything else to stdout.
  */
 async function emit(result, pretty = false) {
   const outcome = { ...result, applyUrl: result.applyUrl ?? result.url ?? formUrl ?? positional[0] };
@@ -1458,6 +1458,19 @@ const THANKS = /thank(s| you)\b[^.!?\n]{0,60}(appl|interest|submi|time)|dzi[eę]
 const QUIET_WINDOW_MS = 3 * 60_000;
 const SAYS_SENT_URL = /confirmation|thank[-_]?you|submitted/i;
 const WANTS_ACCOUNT = /sign in to apply|log in to apply|create (an )?account to apply|create your account/i;
+/*
+ * A page with no form on it that says the posting is over, in its own words. On 2026-12-08 one
+ * Teamtailor page read "This position is no longer active" and the run reported "no form fields on the
+ * page": the card then waited for me as a form to find, when all it needed was hiding.
+ */
+const CLOSED_WORDS = /[^.!?\n]{0,80}(?:no longer (?:active|available|open|accepting (?:new )?applications|taking applications)|(?:position|job|role|vacancy|opening|posting) (?:has been|is|was) (?:closed|filled)|(?:job|posting|ad|offer|position|vacancy) (?:has )?expired|applications? (?:for this (?:position|job|role) )?(?:are|is|have) (?:now )?closed|oferta (?:jest )?(?:już )?(?:nieaktualna|wygasła|zakończona|zamknięta)|ogłoszenie (?:jest )?(?:już )?(?:nieaktualne|wygasło)|rekrutacja (?:została )?(?:zakończona|zamknięta))[^.!?\n]{0,40}/i;
+
+/** What the page says of a posting that takes no more applications, or null. Asked only where no form was found. */
+async function closedWords(page) {
+  const text = await page.evaluate(() => document.body?.innerText ?? "").catch(() => "");
+  const said = CLOSED_WORDS.exec(text);
+  return said ? said[0].replace(/\s+/g, " ").trim().slice(0, 160) : null;
+}
 
 const HOLD_WORDS = {
   en: {
@@ -1526,7 +1539,7 @@ const drawMarkStyle = () => {
 };
 
 /** Runs in the window's top page: the badge in its corner. Drawn again after every navigation. */
-const drawBadge = ({ lines, tone, next, hide, jump }) => {
+const drawBadge = ({ what, lines, tone, next, hide, jump }) => {
   let off = false;
   try { off = sessionStorage.getItem("jh-badge-off") === "1"; } catch (error) {}
   let host = document.getElementById("jh-badge");
@@ -1540,6 +1553,7 @@ const drawBadge = ({ lines, tone, next, hide, jump }) => {
       ".b{font:13px/1.45 'Segoe UI',system-ui,sans-serif;color:#F4F2FA;background:#15161F;border:1px solid rgba(255,255,255,.1);"
         + "border-radius:16px;padding:12px 14px;max-width:300px;box-shadow:0 12px 40px rgba(0,0,0,.45)}"
         + ".t{font-weight:700;letter-spacing:.02em;color:#FFB08D;margin-bottom:4px}"
+        + ".w{font-weight:600;color:#F4F2FA;margin-bottom:6px;overflow-wrap:anywhere}"
         + ".b.done .t{color:#6BE0A6}.l{color:#CFCBDC}.l+.l{color:#8F8AA3;margin-top:2px}"
         + ".row{display:flex;gap:8px;margin-top:10px}.row:empty{display:none}"
         + "button{font:inherit;font-weight:600;border:0;border-radius:999px;padding:6px 12px;cursor:pointer}"
@@ -1554,7 +1568,7 @@ const drawBadge = ({ lines, tone, next, hide, jump }) => {
   }
   host.style.display = off && tone !== "done" ? "none" : "block";
   const box = host.__box;
-  const key = JSON.stringify([lines, tone, next, jump]);
+  const key = JSON.stringify([what, lines, tone, next, jump]);
   if (box.__key === key) return;
   box.__key = key;
   box.className = "b" + (tone === "done" ? " done" : "");
@@ -1567,6 +1581,8 @@ const drawBadge = ({ lines, tone, next, hide, jump }) => {
     return el;
   };
   add("div", "t", "Job Hunt");
+  // Which posting this form is for: the window is one of several, and an employer's form does not always say.
+  if (what) add("div", "w", what);
   for (const line of lines) add("div", "l", line);
   const row = add("div", "row", "");
   if (jump && next) {
@@ -1724,8 +1740,9 @@ async function holdWindow(context, firstPage, applyUrl, extra) {
               ...(now.drafting ? [words.drafting(now.drafting)] : []),
               words.yours,
             ];
+    const what = [flags.company, flags.title].filter((part) => typeof part === "string" && part.trim()).join(" · ").slice(0, 140);
     await page
-      .evaluate(drawBadge, { lines, tone: state, next: words.next, hide: words.hide, jump: !framed && now.left.length + now.drafts > 0 })
+      .evaluate(drawBadge, { what, lines, tone: state, next: words.next, hide: words.hide, jump: !framed && now.left.length + now.drafts > 0 })
       .catch(() => {});
   };
 
@@ -1812,7 +1829,8 @@ async function holdWindow(context, firstPage, applyUrl, extra) {
   }
   // No form to hold the window for: the posting opens in the person's own browser instead.
   if (!opened.ok) {
-    await emit({ result: "no-form", reason: opened.reason });
+    const shut = await closedWords(page);
+    await emit(shut ? { result: "closed", reason: shut } : { result: "no-form", reason: opened.reason });
     return 4;
   }
   say({ event: "window", formUrl });
@@ -1828,7 +1846,8 @@ async function holdWindow(context, firstPage, applyUrl, extra) {
   // all. The person's own browser has their logins, and this window would only be in the way.
   if (!report.some((line) => line.includes(" ← "))) {
     const wantsAccount = WANTS_ACCOUNT.test(await page.content().catch(() => ""));
-    await emit(wantsAccount ? { result: "needs-account" } : { result: "no-form", reason: "nothing on the page could be filled" });
+    const shut = wantsAccount ? null : await closedWords(page);
+    await emit(wantsAccount ? { result: "needs-account" } : shut ? { result: "closed", reason: shut } : { result: "no-form", reason: "nothing on the page could be filled" });
     return 4;
   }
   first = await formDoc();
@@ -2107,7 +2126,10 @@ async function main() {
     }
     if (!opened.ok) {
       const file = await shot("noform");
-      await emit({ result: opened.notRemote ? "not-remote" : "no-form", reason: opened.reason, url: page.url(), screenshot: file });
+      const shut = opened.notRemote ? null : await closedWords(page);
+      await emit(shut
+        ? { result: "closed", reason: shut, url: page.url(), screenshot: file }
+        : { result: opened.notRemote ? "not-remote" : "no-form", reason: opened.reason, url: page.url(), screenshot: file });
       return opened.notRemote ? 5 : 4;
     }
     formUrl = page.url();
@@ -2187,15 +2209,21 @@ async function main() {
     if (unsafe) {
       const stumbled = report.filter((line) => line.includes(" ✗ "));
       const file = await shot("unsafe");
+      const shut = stumbled.length > 0 ? null : await closedWords(page);
       await emit(stumbled.length > 0
         ? { result: "fill-failed", reason: stumbled.join("; ").slice(0, 400), filled: report, screenshot: file }
-        : { result: "no-form", reason: "too little on the page to be an application form", url: page.url(), screenshot: file });
+        : shut
+          ? { result: "closed", reason: shut, url: page.url(), screenshot: file }
+          : { result: "no-form", reason: "too little on the page to be an application form", url: page.url(), screenshot: file });
       return stumbled.length > 0 ? 3 : 4;
     }
     // Was reported as a dry run with zero fields — and the page then offered to submit it.
     if (report.length === 0 && vendor !== "linkedin") {
       const file = await shot("noform");
-      await emit({ result: "no-form", reason: "no form fields on the page", url: page.url(), screenshot: file });
+      const shut = await closedWords(page);
+      await emit(shut
+        ? { result: "closed", reason: shut, url: page.url(), screenshot: file }
+        : { result: "no-form", reason: "no form fields on the page", url: page.url(), screenshot: file });
       return 4;
     }
     if (flags["dry-run"]) {

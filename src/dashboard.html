@@ -155,6 +155,9 @@
   .segbar .pill .n { font-size: 12px; color: var(--muted); }
   .segbar .pill[data-stack="good"] .n { color: var(--good); }
   .segbar .pill[data-stack="maybe"] .n { color: var(--warn); }
+  /* "Needs you" stands first and in the note's colour: these are mine to finish, not Claude's to sort. */
+  .segbar .pill[data-stack="waiting"], .segbar .pill[data-stack="waiting"] .n { color: var(--note); }
+  .segbar .pill[data-stack="waiting"] { font-weight: 600; }
   .segbar .pill.is-on, .segbar .pill.is-on:hover { background: var(--accent-tint); color: var(--accent-ink); font-weight: 600;
                                                    box-shadow: inset 0 0 0 1px rgba(255, 122, 69, .35); }
   .segbar .pill.is-on .n { color: inherit; opacity: .8; }
@@ -414,9 +417,22 @@
   .box .pick span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .box .name.sent { color: var(--good); }
   .box .acts { display: flex; flex-wrap: wrap; gap: 6px 16px; }
-  .needsyou { padding: 14px 18px; border-radius: 22px; background: var(--note-bg); color: var(--note); }
-  .needsyou summary { cursor: pointer; font-weight: 600; font-size: 14px; }
-  .needsyou ul { margin: 10px 0 0; padding-left: 18px; display: grid; gap: 6px; font-size: 13px; color: var(--ink-2); }
+  /*
+   * A form that waits for me: its box stands first in the column, in the note's colour, with one
+   * button that goes where the application can be finished and the questions as the form asks them.
+   */
+  .box.waits { background: var(--note-bg); box-shadow: inset 0 0 0 1px rgba(255, 203, 107, .16); }
+  .box.waits .k { color: var(--note); }
+  .box ul.qs { gap: 8px; margin-top: 4px; padding-top: 12px; border-top: 1px solid rgba(255, 203, 107, .14); }
+  .box ul.qs li { display: block; overflow-wrap: anywhere; }
+  .box ul.qs small { display: block; margin-top: 1px; font-size: 12px; line-height: 1.35; color: var(--muted); }
+  .box .go { align-self: flex-start; max-width: 100%; height: auto; min-height: 38px; margin-top: 2px; padding: 8px 18px; font-size: 13.5px; line-height: 1.25; white-space: normal; }
+  .box .pick .two { display: flex; flex-direction: column; gap: 1px; }
+  .box .pick .two b, .box .pick .two small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .box .pick .two b { font-weight: 600; color: var(--ink); }
+  .box .pick .two small { font-size: 12px; color: var(--muted); }
+  .box .pick .two small.why { color: var(--note); }
+  .box.waits .pick { align-items: flex-start; }
   .claudeline { margin: 4px 6px 0; font-size: 12.5px; line-height: 1.5; color: var(--muted); }
   .claudeline:empty { display: none; }
 
@@ -762,7 +778,6 @@
       <div class="dock" id="dock" role="toolbar" aria-label="{{Posting actions}}" hidden></div>
     </div>
     <aside class="side fades" id="sidecol" aria-label="{{Around the posting}}">
-      <details class="needsyou" id="needsyou" hidden></details>
       <div id="side"></div>
       <p class="claudeline" id="claudeline"></p>
     </aside>
@@ -1082,6 +1097,9 @@ const STACKS = [
   // Claude's skips that were close: the score keeps them apart from the obvious misses.
   { id: "near", label: t("Near misses"), test: (job) => isClaudeSkip(job) && job.verdict.score >= NEAR_SCORE },
   { id: "skipped", label: t("Skipped by Claude"), test: (job) => isClaudeSkip(job) },
+  // Not Claude's sorting: the forms that were tried and did not go (waitingJobs). Its pill stands first,
+  // and only while something waits.
+  { id: "waiting", label: t("Needs you"), test: (job) => Boolean(waitingFor(job)) },
 ];
 /*
  * A skip scored this or higher was close (scores of skips run 0–30). All six
@@ -1155,9 +1173,13 @@ let verdictPoll = null;
 // started in this page session, or still open on the server when the page loaded.
 const fills = new Map();
 let fillPoll = null;
-// What stands on record for a card's form, by job key: the server's open attempts
-// (an unattended run that did not send, a "Was it sent?" not answered yet).
+// What waits for me, by job key: the server's open attempts (a form an unattended run or a skill
+// could not send, a "Was it sent?" not answered yet). They are the "Needs you" stack.
 let attempts = new Map();
+// Every attempt this page session saw waiting: a card I finish keeps its place in that stack, marked.
+const waitedOnce = new Map();
+// Stand-in cards for the waiting forms whose posting the feed no longer holds, by job key.
+const ghosts = new Map();
 // "Send by itself" (Settings → Forms), as the server last described it.
 let autoState = { on: false, paused: null, queue: [], sentToday: 0, perDay: 0, cards: "fit", answers: "mine" };
 
@@ -1319,8 +1341,71 @@ function orderJobs(list) {
 }
 
 function stackJobs(id) {
+  if (id === "waiting") return waitingJobs();
   const def = STACKS.find((s) => s.id === id) || STACKS[0];
   return orderJobs(visibleJobs().filter(def.test));
+}
+
+/*
+ * "Needs you": the forms that did not go by themselves, each as its posting's
+ * card (the server's open attempts, db.ts listOpenAttempts). Until 2026-12-08
+ * they were a list in the right column, a line each, ending in a bare link to
+ * the form: it opened empty in the browser, nothing said which posting it was
+ * for, and what I sent from there the app never heard of. Now each is a card
+ * in a stack of its own. The card's right column says in plain words what is
+ * left to me (waitingBox), and "Apply" goes where that can be done: the form
+ * in its window, filled in, or the page itself where no window can take the
+ * application.
+ */
+
+/** The attempt that waits for me on this card, if one does: under its own key or a folded copy's. */
+function waitingFor(job) {
+  for (const key of [job.key].concat(job.aliases || [])) {
+    const attempt = attempts.get(key);
+    if (attempt) return attempt;
+  }
+  return null;
+}
+
+/** The card an attempt belongs to: the feed's, else a stand-in made of what the attempt knows. */
+function cardOf(attempt) {
+  const key = attempt.job_key;
+  const card = (lastSearchPayload.jobs || []).find((job) => job.key === key || (job.aliases || []).includes(key));
+  if (card) return card;
+  let ghost = ghosts.get(key);
+  if (!ghost) {
+    ghost = { ghost: true, key, title: attempt.title || "?", company: attempt.company || "?", applyUrl: attempt.url,
+      location: null, salary: null, postedAt: null, tags: [], aliases: [], verdict: null, fill: false, dismissed: false };
+    ghosts.set(key, ghost);
+  }
+  ghost.fill = Boolean(attempt.fill);
+  return ghost;
+}
+
+/**
+ * The cards of "Needs you": a question whether a form went first, then best
+ * by Claude. The filters do not reach here: a date window must not hide a form
+ * I have yet to send. One I dealt with in this page session stays, marked.
+ */
+function waitingJobs() {
+  if (!searchLoaded) return [];
+  const cards = new Map();
+  for (const attempt of waitedOnce.values()) {
+    const card = cardOf(attempt);
+    const waits = attempts.has(attempt.job_key) && !card.dismissed && !isTracked(card);
+    if (waits || decided.has(card.key)) cards.set(card.key, card);
+  }
+  const asks = (job) => ((waitingFor(job) || {}).result === "unsure" ? 0 : 1);
+  return orderJobs([...cards.values()]).sort((a, b) => asks(a) - asks(b));
+}
+
+/** A waiting card from anywhere on the page: its place in "Needs you". */
+function goToWaiting(key) {
+  if (currentView !== "search") showView("search");
+  stack = "waiting";
+  currentKey = key;
+  hideOpen = false;
+  renderSearch();
 }
 
 /** The job on the card: the one I picked, else the first one not decided yet. */
@@ -1359,7 +1444,11 @@ function renderSearch() {
   searchResults = lastSearchPayload.jobs || [];
   const visible = visibleJobs();
   const counts = Object.fromEntries(STACKS.map((s) => [s.id, visible.filter(s.test).length]));
-  $("stacks").innerHTML = STACKS.map((s) => '<button type="button" class="pill' + (s.id === stack ? " is-on" : "")
+  counts.waiting = waitingJobs().filter((j) => !decided.has(j.key)).length;
+  // "Needs you" first, and only while something waits or I am in it.
+  const pills = STACKS.filter((s) => s.id === "waiting" && (counts.waiting > 0 || stack === "waiting"))
+    .concat(STACKS.filter((s) => s.id !== "waiting"));
+  $("stacks").innerHTML = pills.map((s) => '<button type="button" class="pill' + (s.id === stack ? " is-on" : "")
     + '" data-stack="' + s.id + '" aria-pressed="' + (s.id === stack) + '">' + esc(s.label)
     + ' <span class="n">' + counts[s.id] + "</span></button>").join("");
   $("searchcount").textContent = searchLoaded ? String(counts.all) : "";
@@ -1413,7 +1502,8 @@ function queueHtml(jobs, current) {
   let group = null;
   for (const job of jobs) {
     const now = job.verdict && job.verdict.verdict === "apply" ? "apply" : "rest";
-    if (jobSort === "claude" && group !== null && now !== group) html += '<span class="strip-sep" aria-hidden="true"></span>';
+    // Not in "Needs you": its order is its own (waitingJobs).
+    if (jobSort === "claude" && stack !== "waiting" && group !== null && now !== group) html += '<span class="strip-sep" aria-hidden="true"></span>';
     group = now;
     html += queueItem(job, current);
   }
@@ -1573,7 +1663,17 @@ function claudeHtml(job) {
 const ARROW_OUT = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"></path></svg>';
 const CROSS = '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg>';
 
+/** A waiting form's posting that the feed no longer holds: what the attempt knew of it, and the way to its page. */
+function ghostCardHtml(job) {
+  return '<article class="card"><div class="cardtop"><span class="chip wait"><span class="dot"></span>' + t("Not in the feed") + "</span>"
+    + '<a class="out" href="' + esc(job.applyUrl) + '" target="_blank" rel="noreferrer noopener">' + t("Open on the board") + " " + ARROW_OUT + "</a></div>"
+    + "<div><h1>" + esc(job.title) + '</h1><p class="co">' + esc(job.company) + "</p></div>"
+    + '<p class="note plain">' + t("The feed no longer holds this posting: its board may have taken it down. What is known of its form is on the right.") + "</p>"
+    + "</article>";
+}
+
 function cardHtml(job) {
+  if (job.ghost) return ghostCardHtml(job);
   const v = job.verdict;
   const state = verdictState(job);
   const chip = v
@@ -1715,7 +1815,11 @@ function fillBox(job) {
       + (run.drafting ? '<p class="small">' + esc(tn(run.drafting, "Claude is answering {n} question…", "Claude is answering {n} questions…")) + "</p>" : "")
       + "</section>";
   }
-  if (run.state === "waits") return stoppedBox(run.why, run.left || []);
+  // The record says it best; for the moment before the record is read again, the run itself does.
+  if (run.state === "waits") {
+    return waitingBox(job, waitingFor(job)
+      || { result: run.why, by: "auto", missing: (run.left || []).map((label) => ({ label })), apply_url: run.formUrl, url: job.applyUrl, tries: 1 });
+  }
   if (run.mode === "auto" && run.state === "applied") {
     return head + '<span class="name sent">' + t("Sent by itself") + "</span><p>"
       + t("The application is in the funnel, with the answers that went into the form.") + "</p></section>";
@@ -1749,13 +1853,15 @@ function fillBox(job) {
       + '<p class="small">' + t("Apply there, then press “Add to funnel”.") + "</p></section>";
   }
   if (run.state === "unsure") return unsureBox(false);
+  // A window closed unsent over a form that waits for me: it still does, and the box says what for.
+  if (waitingFor(job)) return waitingBox(job, waitingFor(job));
   return head + '<span class="name">' + t("Closed without sending") + '</span><p class="small">'
     + t("Nothing was sent. “Apply” opens the form again.") + "</p></section>";
 }
 
 /** "Was it sent?": Submit was pressed — by me in the window, or by an unattended run — and nothing confirmed it. */
 function unsureBox(byItself) {
-  return '<section class="box"><span class="k">' + t("Form") + '</span><span class="name">' + t("Was it sent?") + "</span><p>"
+  return '<section class="box waits"><span class="k">' + t("Waits for you") + '</span><span class="name">' + t("Was it sent?") + "</span><p>"
     + (byItself
       ? t("It was being sent by itself, and nothing confirmed that it went. A receipt in your mail would settle it.")
       : t("Submit was pressed, but the window closed before a confirmation showed.")) + "</p>"
@@ -1763,32 +1869,132 @@ function unsureBox(byItself) {
     + '<button type="button" class="linkbtn quiet" data-fill="drop">' + t("No, it was not") + "</button></div></section>";
 }
 
-/** An unattended run did not send this form: why, and the questions that had no answer. */
-function stoppedBox(why, questions) {
-  const reason = String(ATTEMPT_LABEL[why] || t("the form could not be sent unattended"));
-  return '<section class="box"><span class="k">' + t("Form") + '</span><span class="name">' + t("Not sent by itself") + "</span><p>"
-    + esc(reason.charAt(0).toUpperCase() + reason.slice(1)) + ".</p>"
-    + (questions.length
-      ? "<ul>" + questions.slice(0, 4).map((q) => "<li><span>" + esc(q.length > 90 ? q.slice(0, 88) + "…" : q) + "</span></li>").join("") + "</ul>"
-        + (questions.length > 4 ? '<p class="small">' + t("and {n} more", { n: questions.length - 4 }) + "</p>" : "")
-      : "")
-    + '<p class="small">' + t("“Apply” opens the form with everything else filled in.") + "</p></section>";
+/** A site's name for a sentence: the board's as the page calls it, else its host. */
+function siteOf(url) {
+  let host = "";
+  try {
+    host = new URL(url).hostname.replace(/^www\./, "");
+  } catch {
+    return t("The site");
+  }
+  if (/greenhouse/.test(host)) return "Greenhouse";
+  const source = Object.keys(SOURCE_NAME).find((name) => name !== "watchlist" && (SOURCE_HOST[name] ? host === SOURCE_HOST[name] : host.includes(name)));
+  return source ? SOURCE_NAME[source] : host;
 }
 
-/** No run of this card's form on this page: what the record says of it, or that it is next in line. */
+/** After these no window can take the application: what is left is the page itself, in my own browser. */
+const BY_HAND_RESULTS = ["board-form", "needs-account", "no-form", "not-remote", "dry-run"];
+
+/** Where "Apply" goes for a form that waits: its window ("form"), the page in the browser ("page"), nowhere ("closed"). */
+function waitingWay(job, attempt) {
+  if (attempt.result === "closed") return "closed";
+  return job.fill && !BY_HAND_RESULTS.includes(attempt.result) ? "form" : "page";
+}
+
+/**
+ * What stopped a form, in words for me and not the script's: [what is left to
+ * me, a sentence more]. The script's own line (attempt.detail) is quoted only
+ * where it is the site speaking: its refusal after Submit, its "closed".
+ */
+function waitingWords(attempt) {
+  const detail = String(attempt.detail || "").trim();
+  const asked = (attempt.missing || []).length;
+  const site = siteOf(attempt.apply_url || attempt.url);
+  switch (attempt.result) {
+    case "unsure":
+      return [t("Was it sent?"), ""];
+    case "missing-answers":
+      return asked
+        ? [tn(asked, "{n} question has no answer", "{n} questions have no answer"), t("Everything else in the form is filled in.")]
+        : [t("A question has no answer"), detail || t("Everything else in the form is filled in.")];
+    case "needs-code":
+      return [t("A code from an e-mail"), t("{site} e-mails a code before it takes an application: press Submit in the window, then type the code there.", { site })];
+    case "captcha":
+      return [t("A CAPTCHA to pass"), t("Everything else is filled in; the puzzle is yours.")];
+    case "submit-failed":
+      return [t("The form did not go"), detail ? t("Submit was pressed, and the page answered: {words}", { words: quote(detail) }) : t("Submit was pressed, and the page did not take the form.")];
+    case "fill-failed":
+      return [t("A field did not take its answer"), detail];
+    case "no-submit-button":
+      return [t("No button that sends it was found"), t("The form is filled in: sending it is what is left.")];
+    case "crashed":
+      return [t("The run broke off before Submit"), t("Nothing was sent.")];
+    case "not-sent":
+      return [t("The form did not go"), t("You said it was not sent.")];
+    case "board-form":
+      return [t("Only on the board itself"), t("{site} takes this application through its own form, and nothing here can fill that one.", { site })];
+    case "needs-account":
+      return [t("The site wants an account"), t("Log in there yourself, then apply.")];
+    case "no-form":
+      return [t("No form was found"), t("The page the posting leads to has no form that could be filled for you.")];
+    case "closed":
+      return [t("The posting is closed"), t("Its page takes no more applications.") + (detail && !/^justjoin\.it:/.test(detail) ? " " + quote(detail) : "")];
+    case "not-remote":
+      return [t("Not marked as remote"), t("The board's page says office or hybrid, so nothing was sent.")];
+    default:
+      return [t("The form did not go by itself"), detail];
+  }
+}
+
+/**
+ * A form that waits for me: what is left, one button — the dock's "Apply" under
+ * another name, because here it is known where it leads — and under it the
+ * questions as the form asks them, with what each offers. The button comes
+ * before the list: five long questions pushed it off a 720 px window.
+ */
+function waitingBox(job, attempt) {
+  if (attempt.result === "unsure") return unsureBox(attempt.by === "auto");
+  const [title, text] = waitingWords(attempt);
+  const way = waitingWay(job, attempt);
+  const cut = (words, max) => (words.length > max ? words.slice(0, max - 1).trimEnd() + "…" : words);
+  const asked = attempt.missing || [];
+  const questions = asked.length
+    ? '<ul class="qs">' + asked.slice(0, 6).map((q) => "<li>" + esc(cut(q.label, 120))
+      + (q.options && q.options.length ? "<small>" + esc(cut(q.options.join(" / "), 96)) + "</small>" : "") + "</li>").join("") + "</ul>"
+      + (asked.length > 6 ? '<p class="small">' + t("and {n} more", { n: asked.length - 6 }) + "</p>" : "")
+    : "";
+  const button = way === "closed"
+    ? '<button type="button" class="btn main go" data-act="reason" data-reason="вакансия неактуальна">' + t("Hide the posting") + "</button>"
+    : '<button type="button" class="btn main go" data-act="apply">' + (way === "form" ? t("Open the form") : t("Open the page")) + "</button>";
+  const next = way === "form"
+    ? t("It opens in a Chrome window, filled in. Finish it and press Submit there: the card moves to the funnel on its own.")
+    : way === "page"
+      ? t("It opens in your browser. Once you have applied there, press “Add to funnel”.")
+      : t("It leaves the feed as out of date. “Open on the board” on the card still shows its page.");
+  return '<section class="box waits"><span class="k">' + t("Waits for you") + '</span><span class="name">' + esc(title) + "</span>"
+    + (text ? "<p>" + esc(text) + "</p>" : "") + button
+    + '<p class="small">' + next + (attempt.tries > 1 ? " " + t("Tried {n} times.", { n: attempt.tries }) : "") + "</p>" + questions + "</section>";
+}
+
+/** No run of this card's form on this page: what waits for me on it, or that it is next in line. */
 function recordBox(job) {
   if (isTracked(job)) return "";
-  const attempt = attempts.get(job.key);
-  if (attempt && attempt.result === "unsure") return unsureBox(attempt.by === "auto");
-  if (attempt && attempt.by === "auto") return stoppedBox(attempt.result, (attempt.missing || []).map((field) => field.label));
-  if (!attempt && autoState.on && autoState.queue.includes(job.key)) {
+  const attempt = waitingFor(job);
+  if (attempt) return waitingBox(job, attempt);
+  if (autoState.on && autoState.queue.includes(job.key)) {
     return '<section class="box"><span class="k">' + t("Form") + '</span><span class="name">' + t("Next in line to be sent") + "</span><p>"
       + t("It will be filled in the background and sent if nothing in it is left to decide. “Apply” opens it for you instead.") + "</p></section>";
   }
   return "";
 }
 
+/** With no posting on the card: the forms that wait for me, each a click from its card. */
+function needsBox() {
+  const jobs = waitingJobs().filter((job) => !decided.has(job.key));
+  if (jobs.length === 0) return "";
+  const shown = jobs.slice(0, 5);
+  return '<section class="box waits"><span class="k">' + t("Needs you") + '</span><span class="name">'
+    + tn(jobs.length, "{n} form waits for you", "{n} forms wait for you") + "</span>"
+    + shown.map((job) => '<button type="button" class="pick" data-wait="' + esc(job.key) + '">' + scoreTile(job)
+      + '<span class="two"><b>' + esc(job.company || "?") + "</b><small>" + esc(job.title || "") + '</small><small class="why">'
+      + esc(waitingWords(waitingFor(job) || {})[0]) + "</small></span></button>").join("")
+    + (jobs.length > shown.length ? '<p class="small">' + t("and {n} more", { n: jobs.length - shown.length }) + "</p>" : "")
+    + '<button type="button" class="linkbtn" data-stack-go="waiting">' + t("Go through them") + "</button></section>";
+}
+
 function sideHtml(job) {
+  // A stand-in card has no board and met no rule: its form and the company are what is known.
+  if (job.ghost) return fillBox(job) + companyBox(job);
   return fillBox(job) + companyBox(job) + copiesBox(job) + rulesBox(job);
 }
 
@@ -1799,7 +2005,7 @@ function sideHtml(job) {
  * fresh the boards are and which of them failed, and where the funnel stands.
  */
 function homeSideHtml() {
-  return newBox() + autoBox() + boardsBox() + funnelBox();
+  return needsBox() + newBox() + autoBox() + boardsBox() + funnelBox();
 }
 
 /** "Send by itself", when it is on: what it sent today, what waits for me, what holds it. */
@@ -1893,7 +2099,7 @@ function hideMenuHtml(job) {
 
 /** No card to show: the stack is done, or there is nothing in it yet. */
 function emptyHtml(jobs, counts) {
-  const nextStack = stack === "good" ? "maybe" : stack === "maybe" ? "all" : stack === "all" ? "near" : null;
+  const nextStack = stack === "waiting" ? "good" : stack === "good" ? "maybe" : stack === "maybe" ? "all" : stack === "all" ? "near" : null;
   const next = nextStack ? STACKS.find((s) => s.id === nextStack) : null;
   const nextBtn = next && counts[next.id]
     ? '<button type="button" class="btn main" data-stack-go="' + next.id + '">' + esc(t("Next: {stack} · {n}", { stack: quote(next.label), n: counts[next.id] })) + "</button>"
@@ -1967,8 +2173,12 @@ async function act(name, arg) {
   } else if (name === "funnel") {
     await addToFunnel(job);
   } else if (name === "apply") {
+    const waiting = waitingFor(job);
+    // A form that waits for me where no window can take it (the board's own form, an account, no form found):
+    // the page the run stopped at, at once, instead of a window that would open only to find the same.
+    if (waiting && waiting.result !== "unsure" && waitingWay(job, waiting) !== "form") window.open(waiting.apply_url || job.applyUrl, "_blank", "noopener");
     // Where the form can be filled for me, the server opens it in a window of its own (the search says which).
-    if (job.fill) await startFill(job);
+    else if (job.fill) await startFill(job);
     // Else the posting, in the click, so no popup blocker stands in the way. I apply on the page; "Add to funnel" records it.
     else window.open(job.applyUrl, "_blank", "noopener");
   } else if (name === "discuss") {
@@ -2026,7 +2236,7 @@ function noteFill(run) {
       if (currentKey === run.key) advance();
       load();
     } else if (run.state === "waits") {
-      // Said on the card and in "Needs you", not in a toast: it is nothing to drop everything for.
+      // Said on the card and by the "Needs you" stack, not in a toast: it is nothing to drop everything for.
       load();
     }
   }
@@ -2081,20 +2291,27 @@ function takeRuns(runs) {
 async function answerFill(answer) {
   const job = currentJob();
   if (!job) return;
+  const asked = waitingFor(job);
+  const run = fills.get(job.key);
+  // Who had pressed Submit: the record's word, else that of the run this page followed.
+  const byItself = asked ? asked.by === "auto" : Boolean(run && run.mode === "auto");
   fills.delete(job.key);
-  attempts.delete(job.key);
   if (answer === "sent") {
+    if (asked) attempts.delete(asked.job_key);
     await addToFunnel(job);
     return;
   }
-  renderSearch();
   try {
-    // On record as a form I left: the question is not asked again, and nothing sends the card by itself.
-    await postJson("/api/attempts", { url: job.applyUrl, company: job.company, title: job.title, result: "left", by: "me" });
+    // On record as a form that did not go, so the question is not asked again. After an unattended run
+    // the card then waits for me like any form that was not sent; after my own window it is as it was.
+    await postJson("/api/attempts", { url: asked ? asked.url : job.applyUrl, company: job.company, title: job.title, result: "not-sent", by: byItself ? "auto" : "me" });
   } catch {
     // The question comes back with the next load, to be answered again.
   }
-  load();
+  // The record is read again before anything is redrawn: taken off the list first, the card left
+  // "Needs you" for a moment and another one stood in its place when it came back.
+  await load();
+  renderSearch();
 }
 
 /*
@@ -2343,31 +2560,6 @@ function showFreshness(freshness) {
 function renderSourceFilter() {
   $("sourcefilter").innerHTML = SOURCES.map((source) => '<label class="check"><input type="checkbox" value="'
     + esc(source) + '"' + (activeSources.has(source) ? " checked" : "") + '><i aria-hidden="true"></i>' + esc(SOURCE_NAME[source] || source) + "</label>").join("");
-}
-
-/* ---------------- "needs you" ---------------- */
-
-const ATTEMPT_LABEL = {
-  "needs-code": t("code from an email"), "captcha": t("captcha"), "needs-account": t("account needed"),
-  "missing-answers": t("a question has no answer"), "submit-failed": t("sending failed"),
-  "no-form": t("form not found"), "no-submit-button": t("no submit button"), "not-remote": t("not a remote role"),
-  "board-form": t("through the board only"), "closed": t("posting closed"), "dry-run": t("no fields to fill"),
-  "unsure": t("no confirmation after Submit"), "fill-failed": t("a field did not take its answer"), "crashed": t("the run broke off before Submit"),
-};
-
-function renderAttempts(attempts) {
-  const box = $("needsyou");
-  box.hidden = attempts.length === 0;
-  if (attempts.length === 0) return;
-  const open = box.open;
-  box.innerHTML = "<summary>" + tn(attempts.length, "Needs you: {n} application is waiting for you", "Needs you: {n} applications are waiting for you") + "</summary><ul>"
-    + attempts.map((a) => "<li><b>" + esc(a.company || "?") + "</b> — " + esc(a.title || "?")
-      + " · " + esc(ATTEMPT_LABEL[a.result] || a.result)
-      + (a.tries > 1 ? " · " + t("tries: {n}", { n: a.tries }) : "")
-      + (a.detail ? " · " + esc(a.detail) : "")
-      + ' · <a href="' + esc(a.apply_url || a.url) + '" target="_blank" rel="noreferrer noopener">' + t("open the form") + "</a></li>").join("")
-    + "</ul>";
-  box.open = open;
 }
 
 /* ---------------- tracker ---------------- */
@@ -2668,7 +2860,12 @@ function jumpResults(raw) {
   const q = String(raw || "").trim().toLocaleLowerCase();
   const has = (text, needle) => String(text || "").toLocaleLowerCase().includes(needle);
   const shown = visibleJobs();
-  const stacks = STACKS.map((s) => ({ kind: "stack", id: s.id, label: s.label, meta: t("stack · {n}", { n: shown.filter(s.test).length }) }));
+  // "Needs you" first and only while something waits, as in the header, and counted the same way.
+  const stacks = STACKS.filter((s) => s.id === "waiting").concat(STACKS.filter((s) => s.id !== "waiting"))
+    .map((s) => ({ kind: "stack", id: s.id, label: s.label,
+      n: s.id === "waiting" ? waitingJobs().filter((job) => !decided.has(job.key)).length : shown.filter(s.test).length }))
+    .filter((s) => s.id !== "waiting" || s.n > 0)
+    .map((s) => ({ kind: "stack", id: s.id, label: s.label, meta: t("stack · {n}", { n: s.n }) }));
   const jobs = shown.map((job) => ({ kind: "job", id: job.key, job, label: job.title, meta: job.company }));
   const apps = applications.map((a) => ({ kind: "app", id: a.id, app: a, label: a.company + " — " + a.title, meta: t("application · {status}", { status: STATUS_WORD[a.status] || a.status }) }));
   if (q.startsWith("#")) return stacks.filter((s) => has(s.label, q.slice(1)));
@@ -2710,7 +2907,8 @@ function renderJump() {
 
 /** A posting found from Ctrl K: its own stack. */
 function goToJob(job) {
-  const home = STACKS.find((s) => s.id !== "all" && s.test(job)) || STACKS.find((s) => s.id === "all");
+  // The stack Claude put it in, also for a card whose form waits for me: "Needs you" is entered by its own rows.
+  const home = STACKS.find((s) => s.id !== "all" && s.id !== "waiting" && s.test(job)) || STACKS.find((s) => s.id === "all");
   if (currentView !== "search") showView("search");
   stack = home.id;
   currentKey = job.key;
@@ -3740,6 +3938,13 @@ function bindChrome() {
     if (company) return openJump("@" + company.dataset.company);
     const fill = target.closest("[data-fill]");
     if (fill) return answerFill(fill.dataset.fill);
+    // A form that waits for me: its card, the whole stack of them, or the button of its box (the card's own action).
+    const waiting = target.closest("[data-wait]");
+    if (waiting) return goToWaiting(waiting.dataset.wait);
+    const go = target.closest("[data-stack-go]");
+    if (go) return pickStack(go.dataset.stackGo);
+    const button = target.closest("[data-act]");
+    if (button && !button.disabled) return act(button.dataset.act, button.dataset.reason);
     const view = target.closest("[data-view-go]");
     if (view) showView(view.dataset.viewGo);
   });
@@ -3903,11 +4108,10 @@ async function load() {
     applications = list.applications || [];
     trackedUrls = new Set(applications.map((a) => a.url_key).filter(Boolean));
     attempts = new Map((tries.attempts || []).map((attempt) => [attempt.job_key, attempt]));
+    for (const attempt of attempts.values()) waitedOnce.set(attempt.job_key, attempt);
     if (forms.auto) autoState = forms.auto;
     renderStats(s);
     renderRows();
-    // A form I had open in a window myself is not news to me; "Was it sent?" still is.
-    renderAttempts((tries.attempts || []).filter((attempt) => attempt.by !== "me" || attempt.result === "unsure"));
     takeRuns(forms.runs);
     // With no posting on the card, the right column shows the funnel: redraw it with these numbers.
     if (searchLoaded) renderSearch();
