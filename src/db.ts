@@ -88,6 +88,8 @@ export type ApplicationRow = {
   notes: string | null;
   /** When the posting was published (or first seen): how early I applied. */
   posted_at: string | null;
+  /** What went into the form of an application sent unread, as JSON [{label, value}]; null otherwise. */
+  sent_answers: string | null;
 };
 
 /** A row as presented to callers, with `ghosted` derived and days computed. */
@@ -272,6 +274,13 @@ function migrate(database: Database.Database): void {
      * missing answer, a failed submit. Not applications — the funnel stays
      * applications-only. An attempt stops being open once the job is applied
      * to or hidden.
+     *
+     * by: who it was. 'auto' — the dashboard tried to send the form by itself
+     * (src/apply-runner.ts startAuto); 'me' — I had the form open in a fill
+     * window and it ended unsent; NULL — a run of the script from a skill.
+     * A card with any attempt is never sent by itself again: what did not go
+     * once, and what I opened myself, is mine. missing: the questions that
+     * had no answer, as JSON [{label, type, options}].
      */
     CREATE TABLE IF NOT EXISTS attempts (
       id         INTEGER PRIMARY KEY,
@@ -418,6 +427,29 @@ function migrate(database: Database.Database): void {
       at    TEXT NOT NULL,
       PRIMARY KEY (kind, key)
     );
+
+    /*
+     * What I answered on an application form by hand (scripts/apply.mjs --hold
+     * reads the form as I submit it), so the same question is asked of me once.
+     * One row per question: label_key is the question without its form's
+     * decoration (src/form-answers.ts), and a later answer replaces the earlier.
+     * control: text | long | choice. reuse: sure (filled as it is), draft
+     * (filled, marked for me to check), material (never filled: only shown to
+     * Claude as how I answered before).
+     */
+    CREATE TABLE IF NOT EXISTS form_answers (
+      id         INTEGER PRIMARY KEY,
+      label_key  TEXT NOT NULL UNIQUE,
+      question   TEXT NOT NULL,
+      answer     TEXT NOT NULL,
+      control    TEXT NOT NULL,
+      reuse      TEXT NOT NULL,
+      company    TEXT,
+      job_key    TEXT,
+      learned_at TEXT NOT NULL,
+      used       INTEGER NOT NULL DEFAULT 0,
+      used_at    TEXT
+    );
   `);
 
   /*
@@ -448,6 +480,16 @@ function migrate(database: Database.Database): void {
   // The place the posting's page gives (LinkedIn's "Poland", which JobSpy drops
   // from about 15% of its rows): a re-judge from the saved text used to lose it.
   // "" means the page was read and named none.
+  // Answers that went with an application the dashboard sent by itself, as JSON
+  // [{label, value}]: nobody read that form before it went, so it can be read after.
+  if (!appColumns.some((column) => column.name === "sent_answers")) {
+    database.exec("ALTER TABLE applications ADD COLUMN sent_answers TEXT");
+  }
+  const attemptColumns = database.prepare<[], { name: string }>("PRAGMA table_info(attempts)").all();
+  for (const column of ["by", "missing"]) {
+    if (!attemptColumns.some((existing) => existing.name === column)) database.exec(`ALTER TABLE attempts ADD COLUMN "${column}" TEXT`);
+  }
+
   const textColumns = database.prepare<[], { name: string }>("PRAGMA table_info(posting_texts)").all();
   if (!textColumns.some((column) => column.name === "location")) {
     database.exec("ALTER TABLE posting_texts ADD COLUMN location TEXT");
@@ -539,6 +581,8 @@ export type NewApplication = {
   appliedAt?: string;
   /** The posting's publication date (or when it was first seen), if known. */
   postedAt?: string | null;
+  /** The answers that went into the form, when nobody read it before it was sent. */
+  answers?: Array<{ label: string; value: string }> | null;
 };
 
 /** Matches on jobKey, so a tracking-parameter variant finds the same row. */
@@ -577,8 +621,8 @@ export function insertApplication(
   const result = getDb()
     .prepare(
       `INSERT INTO applications
-         (company, title, url, url_key, source, location, salary, status, applied_at, response_at, last_update, notes, posted_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
+         (company, title, url, url_key, source, location, salary, status, applied_at, response_at, last_update, notes, posted_at, sent_answers)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`,
     )
     .run(
       input.company,
@@ -593,6 +637,7 @@ export function insertApplication(
       timestamp,
       initialNote,
       validIso(input.postedAt),
+      input.answers?.length ? JSON.stringify(input.answers) : null,
     );
 
   const created = getApplication(Number(result.lastInsertRowid));
@@ -1008,6 +1053,10 @@ export type Attempt = {
   result: string;
   detail: string | null;
   screenshot: string | null;
+  /** 'auto': the dashboard's own try at sending; 'me': my fill window, ended unsent; null: a skill's run. */
+  by: string | null;
+  /** The questions that had no answer, as JSON [{label, type, options}]. */
+  missing: string | null;
   /** How many runs this job has had. */
   tries: number;
 };
@@ -1020,11 +1069,13 @@ export function recordAttempt(input: {
   result: string;
   detail?: string | null;
   screenshot?: string | null;
-}): void {
-  getDb()
+  by?: "auto" | "me" | null;
+  missing?: Array<{ label: string; type?: string; options?: string[] }> | null;
+}): number {
+  const written = getDb()
     .prepare(
-      `INSERT INTO attempts (job_key, url, apply_url, company, title, at, result, detail, screenshot)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO attempts (job_key, url, apply_url, company, title, at, result, detail, screenshot, "by", missing)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       jobKey(input.url),
@@ -1036,10 +1087,62 @@ export function recordAttempt(input: {
       input.result,
       input.detail ?? null,
       input.screenshot ?? null,
+      input.by ?? null,
+      input.missing?.length ? JSON.stringify(input.missing) : null,
     );
+  return Number(written.lastInsertRowid);
 }
 
-/** The latest attempt per job, for jobs not yet applied to or hidden. */
+/**
+ * How a run that was written down when it started has ended (src/apply-runner.ts
+ * writes the row first: a run cut off by a restart must not leave a card that
+ * looks untried).
+ */
+export function finishAttempt(
+  id: number,
+  end: { result: string; applyUrl?: string | null; detail?: string | null; missing?: Array<{ label: string; type?: string; options?: string[] }> | null },
+): void {
+  getDb()
+    .prepare("UPDATE attempts SET result = ?, apply_url = COALESCE(?, apply_url), detail = ?, missing = ?, at = ? WHERE id = ?")
+    .run(end.result, end.applyUrl ?? null, end.detail ?? null, end.missing?.length ? JSON.stringify(end.missing) : null, nowIso(), id);
+}
+
+/**
+ * Unattended runs still marked as started when the dashboard starts: it was
+ * stopped while they were at a form. Whether Submit had been pressed nobody
+ * knows, so each becomes the question "was it sent?". Returns how many.
+ */
+export function closeCutOffRuns(): number {
+  return getDb()
+    .prepare(
+      `UPDATE attempts SET result = 'unsure', detail = 'the app was stopped while this form was being sent: it may or may not have gone'
+        WHERE result = 'started' AND "by" = 'auto'`,
+    )
+    .run().changes;
+}
+
+/** Every job that has had an attempt, whoever made it: none of them is sent by itself. */
+export function attemptedKeys(): Set<string> {
+  return new Set(getDb().prepare<[], { job_key: string }>("SELECT DISTINCT job_key FROM attempts").all().map((row) => row.job_key));
+}
+
+/** Applications the dashboard sent by itself since the given moment (its notes say by=auto). */
+export function countAutoSent(sinceIso: string): number {
+  return (
+    getDb()
+      .prepare<[string], { n: number }>("SELECT COUNT(*) AS n FROM applications WHERE applied_at >= ? AND notes LIKE '%by=auto%'")
+      .get(sinceIso)?.n ?? 0
+  );
+}
+
+/**
+ * The latest attempt per job, for jobs not yet applied to or hidden: what
+ * waits for me. Not a form I closed unsent in my own window ('left'): that one
+ * I left, and it is kept only so the card is not sent behind my back. Nor an
+ * unattended run that is at its form right now ('started') or that sent it
+ * ('sent', kept so the card is never sent twice, whatever becomes of the
+ * application's row).
+ */
 export function listOpenAttempts(): Attempt[] {
   return getDb()
     .prepare<[], Attempt>(
@@ -1049,6 +1152,7 @@ export function listOpenAttempts(): Attempt[] {
            ON latest.id = a.id
         WHERE a.job_key NOT IN (SELECT url_key FROM applications WHERE url_key IS NOT NULL)
           AND a.job_key NOT IN (SELECT url_key FROM dismissed WHERE url_key IS NOT NULL)
+          AND a.result NOT IN ('left', 'started', 'sent')
         ORDER BY a.id DESC`,
     )
     .all();
@@ -1200,6 +1304,66 @@ export function deleteForget(kind: string, key: string): boolean {
 
 export function listForget(): ForgetRow[] {
   return getDb().prepare<[], ForgetRow>("SELECT * FROM memory_forget ORDER BY at DESC").all();
+}
+
+/* ------------------------------------------------------------------ */
+/* Form answers — what I typed into a form, kept (src/form-answers.ts)  */
+/* ------------------------------------------------------------------ */
+
+export type FormAnswerRow = {
+  id: number;
+  label_key: string;
+  question: string;
+  answer: string;
+  control: "text" | "long" | "choice";
+  reuse: "sure" | "draft" | "material";
+  company: string | null;
+  job_key: string | null;
+  learned_at: string;
+  used: number;
+  used_at: string | null;
+};
+
+/** The answer to a question, replacing an earlier one to the same question. "inserted", "updated" or "same". */
+export function saveFormAnswer(
+  row: Pick<FormAnswerRow, "label_key" | "question" | "answer" | "control" | "reuse" | "company" | "job_key">,
+): "inserted" | "updated" | "same" {
+  const before = getDb()
+    .prepare<[string], { answer: string; reuse: string }>("SELECT answer, reuse FROM form_answers WHERE label_key = ?")
+    .get(row.label_key);
+  if (before && before.answer === row.answer && before.reuse === row.reuse) return "same";
+  getDb()
+    .prepare(
+      `INSERT INTO form_answers (label_key, question, answer, control, reuse, company, job_key, learned_at)
+       VALUES (@label_key, @question, @answer, @control, @reuse, @company, @job_key, @learned_at)
+       ON CONFLICT(label_key) DO UPDATE SET question = excluded.question, answer = excluded.answer,
+         control = excluded.control, reuse = excluded.reuse, company = excluded.company,
+         job_key = excluded.job_key, learned_at = excluded.learned_at`,
+    )
+    .run({ ...row, learned_at: nowIso() });
+  return before ? "updated" : "inserted";
+}
+
+export function getFormAnswer(labelKey: string): FormAnswerRow | null {
+  return getDb().prepare<[string], FormAnswerRow>("SELECT * FROM form_answers WHERE label_key = ?").get(labelKey) ?? null;
+}
+
+/** Newest first. */
+export function listFormAnswers(): FormAnswerRow[] {
+  return getDb().prepare<[], FormAnswerRow>("SELECT * FROM form_answers ORDER BY learned_at DESC, id DESC").all();
+}
+
+export function deleteFormAnswer(id: number): boolean {
+  return getDb().prepare("DELETE FROM form_answers WHERE id = ?").run(id).changes > 0;
+}
+
+/** These answers went into a form just now. */
+export function countFormAnswerUse(ids: number[]): void {
+  const touch = getDb().prepare("UPDATE form_answers SET used = used + 1, used_at = ? WHERE id = ?");
+  const at = nowIso();
+  getDb().transaction(() => {
+    for (const id of ids) touch.run(at, id);
+  })();
 }
 
 export type CriteriaVersionRow = { version: string; text: string; first_seen_at: string };

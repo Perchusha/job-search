@@ -29,7 +29,16 @@ your machine: one SQLite file, no accounts, no cloud, no API keys.
 - **Talks to AI assistants** as an MCP server with 8 tools (`find_jobs`, `log_found_jobs`,
   `update_status`, `get_stats`, …), so "find me jobs and add the good ones to my funnel"
   works from Claude Desktop, Claude Code or Cursor.
-- **Optionally fills application forms** with Playwright (`scripts/apply.mjs`); the batch
+- **Fills application forms and leaves the sending to you.** "Apply" opens the employer's
+  form in a Chrome window with what is known filled in — your profile, your answers from
+  earlier forms, a draft from Claude for an open question — and records the application
+  once you have pressed Submit there yourself. What you typed by hand is kept, so each
+  question is asked of you once (Settings → Forms). Switched on there, it also **sends by
+  itself** the forms with nothing in them to decide — a clear fit, every required field a
+  fact from your profile or an answer you already gave to that very question, no CAPTCHA —
+  one at a time, 15 a day at most, each recorded with the answers that went; everything
+  else waits for you, filled in. Off by default. The same script
+  (`scripts/apply.mjs`, Playwright) can also submit on its own from the skills; the batch
   runner dry-runs unless told `--submit`.
 
 The dashboard speaks English, or Russian if you pick it under **Settings**; Claude writes its
@@ -95,6 +104,8 @@ src/
   screening.ts       title, language and age rules, and what your hides teach
   pipeline.ts        fetch → dedupe → score → filter → rank
   verdict.ts         Claude's verdict: the queue, the prompt, the schema
+  apply-runner.ts    "Apply": the form in a Chrome window, filled and handed over; "send by itself"
+  form-answers.ts    what you typed into forms, kept for the next one; form-drafts.ts drafts the rest
   dashboard.ts/.html the local web app
   i18n.ts            its two languages; locale-ru.json has the Russian
   index.ts           the MCP server

@@ -58,6 +58,63 @@ Result line (stdout, JSON) and exit code:
 | `not-remote` | 5 | LinkedIn's own tag says hybrid/on-site. Hide the job with that reason — unless it is a giant's Warsaw office: re-run with `--office-ok`. |
 | `needs-code` | 6 | The board e-mailed a "confirm you're a human" code (Greenhouse does). Re-run with `--headed`: the window stays open and the **user** types the code. The script never reads the mailbox. |
 
+## `--hold`: fill, and leave the sending to the user
+
+This is what the dashboard's "Apply" button runs (src/apply-runner.ts starts
+it; there is rarely a reason to run it by hand):
+
+```
+node scripts/apply.mjs <postingUrl> --hold --url <postingUrl> --key <jobKey> --company "<co>" --title "<title>" \
+     --source <board> --profile-dir <dir> [--lang en|ru] [--pay ..] [--contract uop|b2b] [--office-ok]
+```
+
+The form opens in a visible Chrome window on `--profile-dir`, the known fields
+are filled and **nothing that sends is pressed**: the user reads the form,
+answers what is left, passes the CAPTCHA or types the e-mailed code, and
+presses Submit. No cover letter is written, and a missing answer, a CAPTCHA or
+a code is not an error here. Required questions nothing answered get a draft
+from Claude (the dashboard's `/api/apply/drafts`), marked as one; answers the
+user gave on earlier forms come from `/api/answers/known`. Stdout is one JSON
+object a line: `{"event":"handed", filled, left[], drafts, drafting}` while
+the window is open, then one result:
+
+| `result` | Meaning |
+| --- | --- |
+| `applied` | The user sent it and the page confirmed it: recorded in the funnel (`by=me` in the notes), and what they typed by hand was kept (`learned`) |
+| `left` | The window was closed with nothing sent |
+| `unsure` | Submit was pressed, but no confirmation was seen before the window closed; nothing is recorded, the dashboard asks the user |
+| `board-form` / `needs-account` / `closed` / `no-form` | No form to hold a window for: the dashboard opens the posting in the user's browser instead. LinkedIn is always `board-form` here: a held window is not logged in |
+
+## `--auto`: send with nobody reading the form
+
+What the dashboard does by itself once the user has switched on **Settings →
+Forms → Send by itself** (src/apply-runner.ts `startAuto`, one card at a time,
+only for cards Claude calls `apply`). Do not run it by hand for a real posting
+unless the user asks for exactly that: it presses Submit unread.
+
+```
+node scripts/apply.mjs <postingUrl> --auto --url <postingUrl> --key <jobKey> --company "<co>" --title "<title>"      --source <board> --profile-dir <dir> [--pay ..] [--contract uop|b2b] [--office-ok]
+```
+
+Headless, and stricter than a plain run. A named field ("Phone", "City") is
+filled from profile.json; a question somebody wrote is answered only the way
+the user answered that very question on a form they sent themselves
+(`/api/answers/known`), apart from pay, notice, "applied before?", "how did
+you hear" and a demographic "prefer not to say". No cover letter, no drafts
+from Claude; a tick box only as a consent about data or terms; Greenhouse and
+LinkedIn are not opened at all. It prints `{"event":"submit"}` just before it
+presses Submit, then one result, and records nothing but an application: its
+caller writes down what did not go.
+
+| `result` | Meaning |
+| --- | --- |
+| `applied` | Sent, and the page said so in words it did not show before Submit: in the funnel with `by=auto` and the answers that went (`sent`) |
+| `unsure` | Submit was pressed and the page confirmed nothing (or the run broke off after it): the dashboard asks the user, and sends nothing else until they answer |
+| `missing-answers` | A required field has no answer this mode accepts; `missing[]` lists them. Nothing was sent |
+| `fill-failed` / `submit-failed` / `no-submit-button` | A field did not take its answer / the site refused the form / nothing to press. Nothing was sent |
+| `captcha` / `needs-code` / `needs-account` / `board-form` / `closed` / `no-form` | Not a form to send unread |
+| `crashed` | The run broke off before Submit |
+
 Rules live in `answerFor()` in the script: label regex → value. When a
 `missing-answers` label is one that will recur (a new phrasing of "notice
 period", a Polish label), put the answer in the bank instead of an

@@ -55,6 +55,21 @@ export type Preferences = {
   memoryDays: number;
   /** The interface, the server's messages, and what Claude writes from now on (src/i18n.ts). */
   language: Language;
+  /**
+   * "Apply" opens the employer's form in a Chrome window with the known
+   * fields filled in (src/apply-runner.ts). Off: it opens the posting in the
+   * browser and nothing else, as it did before.
+   */
+  fillForms: boolean;
+  /**
+   * The dashboard sends an application by itself where there is nothing to
+   * decide: a card Claude calls a fit, a form whose every required field has
+   * an answer from the profile or from what I wrote to that very question
+   * before, no CAPTCHA, code or account (dashboard.ts autoTick,
+   * apply-runner.ts startAuto). Everything else waits for me. Off unless I
+   * switch it on; needs fillForms.
+   */
+  autoSend: boolean;
 };
 
 const KEY = "preferences";
@@ -76,6 +91,8 @@ export function defaultPreferences(): Preferences {
     rulesOff: [],
     memoryDays: 0,
     language: "en",
+    fillForms: true,
+    autoSend: false,
   };
 }
 
@@ -129,6 +146,14 @@ function validated(input: Record<string, unknown>, base: Preferences): Preferenc
   if ("language" in input) {
     if (!LANGUAGES.includes(input["language"] as Language)) throw new Error(`language must be one of: ${LANGUAGES.join(", ")}`);
     next.language = input["language"] as Language;
+  }
+  if ("fillForms" in input) {
+    if (typeof input["fillForms"] !== "boolean") throw new Error("fillForms must be true or false");
+    next.fillForms = input["fillForms"];
+  }
+  if ("autoSend" in input) {
+    if (typeof input["autoSend"] !== "boolean") throw new Error("autoSend must be true or false");
+    next.autoSend = input["autoSend"];
   }
   if ("rulesOff" in input) {
     // Which ids exist is screening.ts's to say (the server checks before saving); here only the shape.

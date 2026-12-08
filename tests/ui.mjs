@@ -16,7 +16,7 @@
 
 import Database from "better-sqlite3";
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -31,6 +31,13 @@ const BASE = `http://127.0.0.1:${PORT}`;
 const DB = join(tmpdir(), `job-hunt-test-ui-${process.pid}.db`);
 // What the stand-in for `claude -p` was given, one JSON line per call.
 const CLAUDE_LOG = join(tmpdir(), `job-hunt-test-ui-${process.pid}-claude.jsonl`);
+// "Apply" through a fill window: how the stand-in for scripts/apply.mjs is to end (tests/fake-fill.mjs),
+// and the postings the dashboard gave to the browser instead (tests/fake-opener.mjs).
+const FILL_PLAN = join(tmpdir(), `job-hunt-test-ui-${process.pid}-fill.txt`);
+const OPENER_LOG = join(tmpdir(), `job-hunt-test-ui-${process.pid}-opened.txt`);
+// "Send by itself": how each company's unattended run is to end, and the runs that were started at all.
+const AUTO_PLAN = join(tmpdir(), `job-hunt-test-ui-${process.pid}-auto.json`);
+const AUTO_LOG = join(tmpdir(), `job-hunt-test-ui-${process.pid}-auto.jsonl`);
 
 let failures = 0;
 const check = (label, ok, detail = "") => {
@@ -155,6 +162,17 @@ function startDashboard() {
       JOBHUNT_CLAUDE: join(process.cwd(), "tests", "fake-claude.mjs"),
       JOBHUNT_CLAUDE_AUTO: "0",
       FAKE_CLAUDE_LOG: CLAUDE_LOG,
+      // No Chrome and no real browser tab either: tests/hold.mjs is where a real form is filled.
+      JOBHUNT_FILL_SCRIPT: join(process.cwd(), "tests", "fake-fill.mjs"),
+      FAKE_FILL_PLAN: FILL_PLAN,
+      JOBHUNT_OPENER: join(process.cwd(), "tests", "fake-opener.mjs"),
+      FAKE_OPENER_LOG: OPENER_LOG,
+      // "Send by itself" looks for the next card twice a second here, not once a minute.
+      JOBHUNT_AUTO_TICK_MS: "400",
+      JOBHUNT_AUTO_PAUSE_MS: "300",
+      FAKE_AUTO_PLAN: AUTO_PLAN,
+      FAKE_AUTO_LOG: AUTO_LOG,
+      FAKE_AUTO_MS: "4000",
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -211,6 +229,13 @@ async function main() {
   process.on("exit", () => {
     server.kill();
     rmSync(CLAUDE_LOG, { force: true });
+    rmSync(FILL_PLAN, { force: true });
+    rmSync(OPENER_LOG, { force: true });
+    rmSync(AUTO_PLAN, { force: true });
+    rmSync(AUTO_LOG, { force: true });
+    // The runner makes a profile folder per window beside the database, even for a stand-in.
+    for (const slot of [1, 2, 3]) rmSync(join(dirname(DB), `chrome-profile-fill-${slot}`), { recursive: true, force: true });
+    rmSync(join(dirname(DB), "chrome-profile-auto"), { recursive: true, force: true });
     // Best effort: on Windows the child may hold the database for a moment.
     for (const suffix of ["", "-wal", "-shm"]) {
       try { rmSync(DB + suffix, { force: true }); } catch { /* next run removes it */ }
@@ -313,6 +338,8 @@ async function main() {
       && html.includes('class="railbtn" id="railsettings"') && !html.includes('id="boards"'));
   check("no native select is drawn: each is a button with its options in one shared listbox",
     !/<select[\s>]/.test(html) && (html.match(/class="select[^"]*" id="[^"]+" data-select=/g) || []).length === 7 && html.includes('id="selpop" role="listbox"'));
+  check("Settings → Forms has both switches, and \"send by itself\" comes switched off",
+    html.includes('id="pref-fill"') && /<input type="checkbox" id="pref-auto" aria-label="Send by itself where there is nothing to decide">/.test(html));
   check("Settings → Claude has the re-judge choice and the criteria history",
     html.includes('id="cl-rejudge"') && html.includes('id="cl-history"'));
   check("every checkbox is drawn: the real input, then its box or switch",
@@ -343,6 +370,7 @@ async function main() {
     "pref-floor", "pref-uop-gross", "pref-uop-b2b", "pref-hours", "pref-derived", "pref-companies", "pref-cities", "pref-polish",
     "rules-list", "rules-freed", "rules-fit",
     "pref-memory", "mem-companies", "mem-roles-stat", "mem-roles", "mem-forgotten", "mem-boards-stat", "mem-boards",
+    "pref-fill", "pref-auto", "ans-stat", "ans-list",
     "search-setup", "search-funnel", "search-queries", "search-boards",
     "dock", "side", "sidecol", "scroller", "drawer", "trackerside", "setnav", "setnav-app", "railsettings", "secs",
   ]) registry.set(id, makeEl(id));
@@ -365,7 +393,8 @@ async function main() {
      ; return {
        load, runSearch, showView, renderRows, renderSearch, esc, act, pickStack, pickJob, onKey, pollVerdicts,
        setStatus, stackJobs, sortedApplications, openSettings, saveSettings, closeSettings, judgeRemaining,
-       jumpResults, jobMenu, saveFilters, restoreFilters,
+       jumpResults, jobMenu, saveFilters, restoreFilters, pollFills,
+       get fills(){ return fills },
        get applications(){ return applications },
        get trackedUrls(){ return trackedUrls },
        get searchResults(){ return searchResults },
@@ -1068,6 +1097,269 @@ async function main() {
   check("a month is the widest the UI can ask for",
     (await (await fetch(`${BASE}/api/search?hoursOld=99999`)).json()).profile.hoursOld === 720, "hoursOld is clamped to the profile window");
 
+  /* ---- "Apply" where the form can be filled: a window of its own, followed from the card ---- */
+  const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const feed = await (await fetch(`${BASE}/api/search`)).json();
+  check("the search says for each card whether \"Apply\" can open its form: not on a board with its own form, yes at an employer's",
+    feed.jobs.length > 0 && feed.jobs.every((j) => typeof j.fill === "boolean")
+      && feed.jobs.filter((j) => /\/\/([\w-]+\.)*(indeed\.com|himalayas\.app|linkedin\.com)\//.test(j.applyUrl)).every((j) => j.fill === false)
+      && feed.jobs.filter((j) => j.applyUrl.startsWith("https://example.com/")).every((j) => j.fill === true),
+    `${feed.jobs.filter((j) => j.fill).length} of ${feed.jobs.length} can`);
+  const formJobs = [21, 22, 23, 24].map((id) => posting(id, "Senior React Engineer", "Fully remote. Senior React and TypeScript engineer." + filler));
+  const formStore = new Database(DB);
+  for (const { key: k, row } of formJobs) {
+    formStore.prepare("INSERT INTO postings (source, job_key, data, posted_at, first_seen, last_seen) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(row.source, k, JSON.stringify(row), today, today, today);
+  }
+  formStore.close();
+  const [sentJob, unsureJob, accountJob, leftJob] = formJobs;
+  const said = () => registry.get("toast").textContent;
+  const fillState = (p) => page.fills.get(p.key)?.state;
+  /** Asks after the window as the page's timer would, until the run has ended; what the right column showed meanwhile. */
+  const followFill = async (p) => {
+    const shown = [];
+    for (let waited = 0; waited < 15_000 && ["starting", "open"].includes(fillState(p)); waited += 200) {
+      await pause(200);
+      await page.pollFills();
+      shown.push(side());
+    }
+    return shown;
+  };
+
+  page.setPayload({ jobs: [job("nostore", "Nostore", "Senior React Engineer", { verdict: verdict("apply", 80), fill: true })], counts: {}, profile: { hoursOld: 720 } });
+  let tabs0 = opened.length;
+  await page.act("apply");
+  check("a form window that does not start falls back to the posting itself, and says so",
+    opened.length === tabs0 + 1 && opened.at(-1).url === "https://example.com/stack/nostore" && /did not start/.test(said()), said());
+  check("\"Apply\" for a posting that is not stored is a 404, and from another site a 403",
+    (await post("/api/apply", { key: "example.com/not-in-the-store" })).status === 404
+      && (await fetch(`${BASE}/api/apply`, { method: "POST", headers: { "Content-Type": "application/json", Origin: "https://evil.example" }, body: JSON.stringify({ key: sentJob.key }) })).status === 403);
+
+  page.setPayload({ jobs: formJobs.map((p) => ({ ...asCard(p), verdict: verdict("apply", 88), fill: true })), counts: {}, profile: { hoursOld: 720 } });
+  page.pickStack("all");
+  page.pickJob(sentJob.key);
+  writeFileSync(FILL_PLAN, "applied");
+  tabs0 = opened.length;
+  await page.act("apply");
+  check("\"Apply\" on such a card opens no tab: the server starts the form's window",
+    opened.length === tabs0 && fillState(sentJob) === "starting" && said() === "Opening Claudeco 21's form in a Chrome window…", `${fillState(sentJob)}: ${said()}`);
+  check("the right column says so, above the company",
+    side().includes("Opening the form…") && side().indexOf("Opening the form…") < side().indexOf("History with the company"), side().slice(0, 200));
+  check("and the dock's button waits for the window", dock().includes('data-act="apply" disabled>Form is open<'), dock().slice(-120));
+  check("the open forms are listed for a page loaded meanwhile",
+    (await (await fetch(`${BASE}/api/apply`)).json()).runs.some((run) => run.key === sentJob.key));
+  await page.act("apply");
+  check("asked again, it only says the form is open", said() === "Claudeco 21: the form is already open in its window" && opened.length === tabs0, said());
+  const whileOpen = await followFill(sentJob);
+  check("while the window is open the card shows what was filled, what Claude drafts and what is left to me",
+    whileOpen.some((html) => html.includes("Open in its window") && html.includes("7 fields filled in, 1 draft to read.")
+      && html.includes("Claude is drafting 2 answers…") && html.includes("Left to you:") && html.includes("Why do you want this role?")),
+    whileOpen.at(0)?.slice(0, 300));
+  check("and that sending is mine", whileOpen.some((html) => html.includes("Press Submit there yourself")));
+  await page.load();
+  check("sent in the window: the card is done and in the funnel without a click, and the next card is up",
+    fillState(sentJob) === "applied" && page.trackedUrls.has(sentJob.key) && page.decided.get(sentJob.key) === "funnel"
+      && page.currentKey === unsureJob.key && /Claudeco 21: sent, the application is in the funnel/.test(said()), `${fillState(sentJob)}, on ${page.currentKey}: ${said()}`);
+  page.pickJob(sentJob.key);
+  check("its card says so, with the answers kept from the form", side().includes("Form sent") && side().includes("2 answers kept for the next forms."), side().slice(0, 300));
+
+  writeFileSync(FILL_PLAN, "unsure");
+  page.pickJob(unsureJob.key);
+  await page.act("apply");
+  await followFill(unsureJob);
+  check("Submit pressed and no confirmation seen: the card asks, and decides nothing",
+    fillState(unsureJob) === "unsure" && side().includes("Was it sent?") && side().includes('data-fill="sent"') && side().includes('data-fill="drop"')
+      && !page.decided.has(unsureJob.key) && page.currentKey === unsureJob.key, `${fillState(unsureJob)}: ${side().slice(0, 200)}`);
+  await clickIn(registry, "side", { fill: "sent" });
+  check("\"Yes\" puts it in the funnel", page.trackedUrls.has(unsureJob.key) && page.decided.get(unsureJob.key) === "funnel" && !page.fills.has(unsureJob.key));
+
+  writeFileSync(FILL_PLAN, "needs-account");
+  page.pickJob(accountJob.key);
+  await page.act("apply");
+  await followFill(accountJob);
+  await pause(600);
+  const givenToBrowser = () => (existsSync(OPENER_LOG) ? readFileSync(OPENER_LOG, "utf8").trim().split("\n") : []);
+  check("a site that wants an account: the posting opens in the browser, and the card says why",
+    fillState(accountJob) === "byhand" && side().includes("Opened in the browser") && side().includes("This site wants an account first.")
+      && said() === "Claudeco 23: opened in the browser, this site wants an account first" && givenToBrowser().includes(accountJob.row.url),
+    `${fillState(accountJob)}: ${said()} / ${givenToBrowser().join(" ")}`);
+  check("nothing is decided for it, and \"Apply\" is there again",
+    !page.decided.has(accountJob.key) && !page.trackedUrls.has(accountJob.key) && dock().includes('data-act="apply">Apply<'));
+
+  writeFileSync(FILL_PLAN, "left");
+  page.pickJob(leftJob.key);
+  await page.act("apply");
+  await followFill(leftJob);
+  check("a window closed without sending leaves the card as it was",
+    fillState(leftJob) === "left" && side().includes("Closed without sending") && !page.decided.has(leftJob.key) && !page.trackedUrls.has(leftJob.key)
+      && dock().includes('data-act="apply">Apply<') && !givenToBrowser().includes(leftJob.row.url), `${fillState(leftJob)}: ${side().slice(0, 160)}`);
+
+  /* ---- Settings → Forms: the switch, and the answers kept from the forms ---- */
+  await post("/api/answers/typed", { company: "Claudeco 21", key: sentJob.key, typed: [
+    { label: "How many people were on your last team?", type: "text", options: [], answer: "Six" },
+    { label: "Why do you want to work at Claudeco 21?", type: "textarea", options: [],
+      answer: "Because Claudeco 21 ships the editor I use every day, and I would like to work on its plugin API with the people who built it." },
+  ] });
+  await page.openSettings("forms");
+  const answersList = () => registry.get("ans-list").innerHTML;
+  check("Settings → Forms: the switch is on, and each kept answer says how it comes back",
+    registry.get("pref-fill").checked === true && registry.get("ans-stat").textContent === "2 answers kept."
+      && answersList().includes("<b>How many people were on your last team?</b>") && answersList().includes("filled in as it is · asked by Claudeco 21")
+      && answersList().includes("only a sample for Claude") && (answersList().match(/data-answer="\d+">remove</g) || []).length === 2,
+    `${registry.get("ans-stat").textContent} ${answersList().slice(0, 300)}`);
+  registry.get("ans-list")._handlers.click({ target: { dataset: { answer: /data-answer="(\d+)"/.exec(answersList())[1] } } });
+  await pause(700);
+  check("\"remove\" takes an answer out", registry.get("ans-stat").textContent === "1 answer kept."
+    && (await (await fetch(`${BASE}/api/answers`)).json()).answers.length === 1, registry.get("ans-stat").textContent);
+  registry.get("pref-fill").checked = false;
+  await page.saveSettings();
+  check("switched off and saved: \"Apply\" opens the posting for every card again",
+    (await (await fetch(`${BASE}/api/settings`)).json()).preferences.fillForms === false
+      && (await (await fetch(`${BASE}/api/search`)).json()).jobs.every((j) => j.fill === false), registry.get("toast").textContent);
+  registry.get("pref-fill").checked = true;
+  await page.saveSettings();
+  check("and on again", (await (await fetch(`${BASE}/api/settings`)).json()).preferences.fillForms === true);
+  page.closeSettings();
+  await pause(1500);
+
+  /* ---- "Send by itself": off until switched on; then only a clear fit nobody has tried, one at a time ---- */
+  const autoJobs = [31, 32, 33, 34, 35, 36].map((id) => posting(id, "Senior React Engineer", "Fully remote. Senior React and TypeScript engineer." + filler));
+  const [goesJob, asksJob, unsureAutoJob, maybeJob, mineJob, lastJob] = autoJobs;
+  const criteriaNow = (await (await fetch(`${BASE}/api/criteria/check`)).json()).current;
+  const autoStore = new Database(DB);
+  for (const [at, { key: k, row }] of autoJobs.entries()) {
+    autoStore.prepare("INSERT INTO postings (source, job_key, data, posted_at, first_seen, last_seen) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(row.source, k, JSON.stringify(row), today, today, today);
+    // Claude's verdict as the stand-in made it for the first posting, under the criteria of this moment.
+    autoStore.prepare(`INSERT INTO verdicts (job_key, url, company, title, verdict, score, summary, details, session_id, model, criteria, requested, text_chars, cost_usd, duration_ms, evaluated_at)
+      SELECT ?, ?, ?, title, ?, ?, summary, details, session_id, model, ?, requested, text_chars, cost_usd, duration_ms, evaluated_at FROM verdicts WHERE job_key = ?`)
+      .run(k, row.url, row.company, row === maybeJob.row ? "maybe" : "apply", 99 - at, criteriaNow, fits.key);
+  }
+  autoStore.close();
+  // Two cards I had my hands on: the first posting of this test, and one of these six.
+  for (const mine of [fits, mineJob]) await post("/api/attempts", { url: mine.row.url, company: mine.row.company, title: mine.row.title, result: "left", by: "me" });
+  writeFileSync(AUTO_PLAN, JSON.stringify({ "Claudeco 31": "applied", "Claudeco 32": "missing-answers", "Claudeco 33": "unsure", "Claudeco 36": "dies" }));
+  const autoRan = () => (existsSync(AUTO_LOG) ? readFileSync(AUTO_LOG, "utf8").trim().split("\n").map((line) => JSON.parse(line).company) : []);
+  const autoNow = async () => (await (await fetch(`${BASE}/api/apply`)).json()).auto;
+  const autoCards = () => ({ jobs: autoJobs.map((p) => ({ ...asCard(p), verdict: verdict(p === maybeJob ? "maybe" : "apply", 90), fill: true })), counts: {}, profile: { hoursOld: 720 } });
+  /** What the page's timers would do: read the server's state again and ask after the runs, until `done` or the time is up. */
+  const autoUntil = async (done, timeoutMs = 40_000) => {
+    for (let waited = 0; waited < timeoutMs; waited += 300) {
+      await page.load();
+      await page.pollFills();
+      if (await done()) return true;
+      await pause(300);
+    }
+    return false;
+  };
+
+  // A save rebuilds the feed, as a refresh does: the six are in it now. Nothing is switched on yet.
+  await post("/api/settings/preferences", { rulesOff: [] });
+  await pause(1500);
+  await page.load();
+  page.setPayload(autoCards());
+  page.pickStack("all");
+  page.pickJob(goesJob.key);
+  check("off by default: clear fits are waiting, and nothing is sent or said about it",
+    (await autoNow()).on === false && (await autoNow()).queue.length === 0 && autoRan().length === 0
+      && !side().includes("Next in line") && page.getVar("autoState").on === false, JSON.stringify(await autoNow()));
+
+  await page.openSettings("forms");
+  check("its switch is off in Settings → Forms", registry.get("pref-auto").checked === false);
+  registry.get("pref-auto").checked = true;
+  await page.saveSettings();
+  page.closeSettings();
+  check("switched on and saved", (await (await fetch(`${BASE}/api/settings`)).json()).preferences.autoSend === true);
+  // The save reads the feed again behind the page: wait that out, then put the six cards back.
+  await pause(1200);
+  await page.load();
+  page.setPayload(autoCards());
+  page.pickStack("all");
+  const standing = page.getVar("autoState");
+  check("the best one is at its form already; in line behind it: the clear fits nobody has tried, best first — not a \"Check\", not a card I had open, not one I left",
+    standing.on === true && autoRan().join() === "Claudeco 31" && standing.queue.join() === [asksJob, unsureAutoJob, lastJob].map((p) => p.key).join(), JSON.stringify(standing));
+  page.pickJob(goesJob.key);
+  check("the first is being sent, one at a time: its card says so, and \"Apply\" waits",
+    fillState(goesJob) === "sending" && side().includes("Being sent by itself…") && dock().includes('data-act="apply" disabled>Being sent…<') && autoRan().join() === "Claudeco 31",
+    `${fillState(goesJob)} / ${autoRan().join()} / ${side().slice(0, 120)}`);
+  page.pickJob(asksJob.key);
+  check("the next one says it is in line, and \"Apply\" is still mine", side().includes("Next in line to be sent") && dock().includes('data-act="apply">Apply<'), side().slice(0, 160));
+  page.pickJob(maybeJob.key);
+  check("a \"Check\" card says nothing of the kind", !side().includes("Next in line") && !side().includes("sent by itself"));
+  page.pickJob(goesJob.key);
+
+  await autoUntil(() => fillState(goesJob) !== "sending");
+  const autoApp = (await (await fetch(`${BASE}/api/applications`)).json()).applications.find((a) => a.company === "Claudeco 31");
+  check("sent and confirmed: in the funnel marked as sent by itself, the card done, a quiet word about it",
+    fillState(goesJob) === "applied" && /by=auto/.test(autoApp?.notes ?? "") && page.trackedUrls.has(goesJob.key) && page.decided.get(goesJob.key) === "funnel"
+      && said() === "Claudeco 31: sent by itself, the application is in the funnel", `${fillState(goesJob)}: ${said()} / ${autoApp?.notes}`);
+  page.showView("tracker");
+  await clickIn(registry, "rows", { app: String(autoApp?.id) });
+  const autoDrawer = registry.get("drawer").innerHTML;
+  check("the application's card lists the answers that went, to read after",
+    autoDrawer.includes("What went with the application") && autoDrawer.includes("Sent by itself, nobody read the form first.")
+      && autoDrawer.includes("<span>Expected salary (PLN, B2B)</span><small>25000</small>") && autoDrawer.includes("<small>Jane Doe CV.pdf</small>"),
+    autoDrawer.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").slice(-400));
+  page.onKey(key("Escape"));
+  page.showView("search");
+
+  // The second cannot be finished alone, the third is sent and not confirmed: that one holds the rest.
+  const held = await autoUntil(async () => (await autoNow()).paused !== null);
+  const afterThree = await autoNow();
+  check("it goes on by itself to the next cards, and stops at a form whose fate is unknown",
+    held && autoRan().join() === "Claudeco 31,Claudeco 32,Claudeco 33" && afterThree.paused.why === "unsure" && afterThree.paused.company === "Claudeco 33" && afterThree.sentToday === 1,
+    `${autoRan().join()} / ${JSON.stringify(afterThree)}`);
+  page.setPayload(autoCards());
+  page.pickStack("all");
+  page.pickJob(asksJob.key);
+  check("what it could not finish waits for me: the card says why and which questions, and \"Apply\" opens the form",
+    side().includes("Not sent by itself") && side().includes("A question has no answer.") && side().includes("Which of our products have you used?")
+      && side().includes("Are you willing to travel twice a year?") && dock().includes('data-act="apply">Apply<') && !page.decided.has(asksJob.key),
+    side().replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").slice(0, 300));
+  check("and \"Needs you\" lists it — with the unconfirmed one, without the forms I had open myself",
+    needs.innerHTML.includes("<b>Claudeco 32</b>") && needs.innerHTML.includes("a question has no answer") && needs.innerHTML.includes("<b>Claudeco 33</b>")
+      && needs.innerHTML.includes("no confirmation after Submit") && !needs.innerHTML.includes("Claudeco 23") && !needs.innerHTML.includes("Claudeco 35"),
+    needs.innerHTML.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").slice(0, 400));
+  page.pickJob(unsureAutoJob.key);
+  check("the unconfirmed one asks whether it went",
+    side().includes("Was it sent?") && side().includes("It was being sent by itself, and nothing confirmed that it went.") && side().includes('data-fill="sent"') && side().includes('data-fill="drop"'),
+    side().replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").slice(0, 300));
+  page.setPayload({ jobs: [], counts: {}, profile: { hoursOld: 720 } });
+  check("with no posting on the card, the right column says where sending stands and what holds it",
+    side().includes("Sending by itself") && side().includes("1 sent today, 2 wait for you") && side().includes("Paused: say on its card whether Claudeco 33&#39;s form went."),
+    side().replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").slice(0, 400));
+  await pause(1500);
+  check("held means held: the fourth card is not touched meanwhile", autoRan().length === 3, autoRan().join());
+
+  page.setPayload(autoCards());
+  page.pickStack("all");
+  page.pickJob(unsureAutoJob.key);
+  await clickIn(registry, "side", { fill: "drop" });
+  await pause(400);
+  check("\"No, it was not\": the card is mine again, with no question on it, and not in the funnel",
+    !side().includes("Was it sent?") && !page.trackedUrls.has(unsureAutoJob.key) && !page.decided.has(unsureAutoJob.key) && dock().includes('data-act="apply">Apply<'),
+    side().replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").slice(0, 200));
+  // The fourth: its run says "pressing Submit" and then dies without a result.
+  const fourth = await autoUntil(async () => autoRan().length === 4 && (await autoNow()).paused !== null);
+  const lastAttempt = (await (await fetch(`${BASE}/api/attempts`)).json()).attempts.find((a) => a.company === "Claudeco 36");
+  check("answered, it goes on to the fourth; a run that breaks off after Submit is \"was it sent?\", never \"not sent\"",
+    fourth && autoRan().join() === "Claudeco 31,Claudeco 32,Claudeco 33,Claudeco 36" && lastAttempt?.result === "unsure" && lastAttempt.by === "auto"
+      && /Submit was pressed, then the run broke off/.test(lastAttempt.detail ?? ""), `${autoRan().join()} / ${JSON.stringify(lastAttempt)}`);
+  await pause(1500);
+  check("no card is tried twice, and the ones that were mine never", autoRan().length === 4 && (await autoNow()).queue.length === 0, `${autoRan().join()} / ${JSON.stringify(await autoNow())}`);
+
+  await page.openSettings("forms");
+  check("the switch shows it is on", registry.get("pref-auto").checked === true);
+  registry.get("pref-auto").checked = false;
+  await page.saveSettings();
+  page.closeSettings();
+  await pause(1200);
+  await page.load();
+  page.setPayload({ jobs: [], counts: {}, profile: { hoursOld: 720 } });
+  check("switched off: nothing is sent by itself any more, and the page stops saying so",
+    (await autoNow()).on === false && page.getVar("autoState").on === false && !side().includes("Sending by itself"), JSON.stringify(await autoNow()));
+  await pause(1000);
+
   /* ---- the other language: one stored setting, and no verdict goes old for it ---- */
   const versionInEnglish = (await (await fetch(`${BASE}/api/criteria/check`)).json()).current;
   check("a language not ours is refused", (await post("/api/settings/preferences", { language: "de" })).status === 400);
@@ -1092,6 +1384,13 @@ async function main() {
     dock().includes(">Скрыть<") && dock().includes(">Подать<") && focus().includes("Подходит · 86")
       && dock().includes('data-reason="не тот стек">не тот стек<') && dock().includes('data-reason="вакансия неактуальна">вакансия неактуальна<'), dock().slice(0, 160));
   check("the server's own words follow it", ((await (await post("/api/verdict/feedback", { key: "nope", expected: "skip" })).json()).error ?? "").includes("нет оценки Claude"));
+  writeFileSync(FILL_PLAN, "needs-account");
+  let ruRun = (await (await post("/api/apply", { key: leftJob.key })).json()).run;
+  for (let waited = 0; waited < 8000 && ruRun.state === "starting"; waited += 200) {
+    await pause(200);
+    ruRun = (await (await fetch(`${BASE}/api/apply/${ruRun.id}`)).json()).run;
+  }
+  check("why a posting opened in the browser instead of its form is said in Russian too", ruRun.state === "byhand" && /сначала нужен аккаунт/.test(ruRun.reason ?? ""), JSON.stringify(ruRun.reason));
   check("the tray app is told the language", (await (await fetch(`${BASE}/api/new-count`)).json()).language === "ru");
   const backToEnglish = await post("/api/settings/preferences", { language: "en" });
   check("and back", backToEnglish.status === 200 && (await (await fetch(`${BASE}/`)).text()).includes('<html lang="en">'));

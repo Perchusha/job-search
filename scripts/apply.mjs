@@ -15,6 +15,21 @@
  *                          [--office-ok]          a giant's office in Warsaw (profile.ts OFFICE_OK):
  *                                                 LinkedIn's Hybrid/On-site tag is no reason to stop
  *   node scripts/apply.mjs --login            # opens a window on linkedin.com; log in, then close it
+ *   node scripts/apply.mjs <applyUrl> --hold --url .. --company .. --title .. [--key <job key>]
+ *                          [--profile-dir <dir>] [--lang en|ru]
+ *                          fill the form in a visible window and hand it over: nothing is
+ *                          submitted, the person finishes the form and presses Submit. The
+ *                          window is watched until then: a confirmed application is recorded
+ *                          in the funnel, and what the person typed by hand is kept as answers
+ *                          for the next form. This is what the dashboard's "Apply" runs
+ *                          (src/apply-runner.ts); see holdWindow() below.
+ *   node scripts/apply.mjs <applyUrl> --auto --url .. --company .. --title .. [--profile-dir <dir>]
+ *                          send it with nobody reading the form first, and only when there is
+ *                          nothing in it to decide: what the dashboard does by itself for the
+ *                          cards Claude calls a fit, once that is switched on in Settings →
+ *                          Forms (src/apply-runner.ts startAuto). Stricter than a plain run —
+ *                          see "Sent with nobody reading it" below — and it leaves recording
+ *                          what did not go to its caller.
  *
  * Exit codes: 0 submitted (or dry run ok) · 2 required field has no answer
  * (the JSON on stdout lists them; put answers in --answers and re-run) ·
@@ -38,7 +53,8 @@ import { basename, join, resolve as resolvePath } from "node:path";
 import { chromium } from "playwright";
 
 const ROOT = resolvePath(new URL("..", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"));
-const PROFILE_FILE = join(ROOT, ".claude/skills/job-apply/profile.json");
+// JOBHUNT_PROFILE: another person's facts for one run (tests/hold.mjs fills its form as Jane Doe).
+const PROFILE_FILE = process.env["JOBHUNT_PROFILE"]?.trim() || join(ROOT, ".claude/skills/job-apply/profile.json");
 if (!existsSync(PROFILE_FILE)) {
   console.error(`No ${PROFILE_FILE}: copy profile.example.json beside it and fill in your own facts.`);
   process.exit(1);
@@ -48,7 +64,8 @@ const PROFILE = JSON.parse(readFileSync(PROFILE_FILE, "utf8"));
 // second profile so an open LinkedIn window never blocks an application elsewhere.
 const USER_DATA = join(homedir(), ".job-hunt", "chrome-profile");
 const USER_DATA_ATS = join(homedir(), ".job-hunt", "chrome-profile-ats");
-const SHOTS = join(homedir(), ".job-hunt", "shots");
+// JOBHUNT_SHOTS: where the screenshots go for one run (tests/auto.mjs keeps its own out of mine).
+const SHOTS = process.env["JOBHUNT_SHOTS"]?.trim() || join(homedir(), ".job-hunt", "shots");
 const DASHBOARD = (process.env["JOBHUNT_URL"] ?? "http://localhost:4321").replace(/\/$/, "");
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
 
@@ -75,6 +92,55 @@ function parseArgs(argv) {
 const { positional, flags } = parseArgs(process.argv.slice(2));
 const log = (...parts) => console.error(...parts);
 const DEBUG = Boolean(process.env["JH_DEBUG"]) || Boolean(flags.debug);
+// Fill, hand the window over, watch — and never press a button that sends.
+const HOLD = Boolean(flags.hold);
+
+/*
+ * Sent with nobody reading it (--auto). The form goes only when every required
+ * field has an answer that is a fact: the profile's, or what the person wrote
+ * to this very question on an earlier form. So, unlike a plain run:
+ *   - a box for a long answer takes only the person's own earlier answer to
+ *     that question. The label rules key on single words ("source", "degree",
+ *     "hours"), and in a question somebody wrote themselves such a word is
+ *     there by chance. Pay and notice are the exception: they are never kept
+ *     as answers, so the profile is their only source;
+ *   - the same goes for any question somebody wrote, whatever it is answered
+ *     in: a named field ("Phone", "City") is the profile's, a question ("Have
+ *     you used React in production?") is answered only as the person already
+ *     answered it on a form they sent — isAsked() draws the line and lists
+ *     the few exceptions;
+ *   - a tick box or a Yes/No is a consent only when it is about personal data
+ *     or the site's terms. "I agree to relocate" is a question, and a required
+ *     box nothing here understands is left for the person;
+ *   - no cover letter is written, and Claude's drafts are not used at all;
+ *   - Greenhouse is not tried: it e-mails a code to a script's application,
+ *     and pressing Submit only to leave at that step sends the person a code
+ *     for nothing;
+ *   - "the form is gone and nothing complains" is not a confirmation. Without
+ *     the page's own words the outcome is "unsure", and the person is asked.
+ * Headless, on the profile folder its caller names. The caller records what
+ * did not go (src/apply-runner.ts): this script only prints the result.
+ */
+const AUTO = Boolean(flags.auto) && !HOLD;
+/** What went into the form on an --auto run, by field: { label, value } as it was sent. */
+const SENT = new Map();
+/** Set just before an --auto run presses Submit: a run that breaks off from there on may have sent the form. */
+let submitPressed = false;
+/** Personal data, the site's terms: the only things an --auto run agrees to. */
+const DATA_CONSENT = /privacy|gdpr|rodo|personal data|(my|your|of) data|dan\w+ osobow|przetwarzani|data processing|processing of|terms (of|and|&)|terms$|regulamin|polityk\w* prywatno|candidate notice|recruitment process|proces\w* rekrutac/;
+/** Asked on nearly every form and never kept as answers (src/form-answers.ts): the profile answers them, in a long box too. */
+const LONG_FROM_PROFILE = /salary|compensation|remuneration|wynagrodzen|stawk|expected (pay|rate|income)|pay expectation|rate expectation|financial expectation|oczekiwan|notice period|okres wypowiedzenia|when (can|could) you start|start date|available (from|to start)|how soon|dostępność/;
+
+/*
+ * Answers by the field's exact label, ahead of every rule: what the person
+ * answered to this very question on an earlier form (the dashboard keeps them,
+ * src/form-answers.ts), and in a held window Claude's drafts for the open
+ * questions. label → { value, mark }: "done" is filled as a fact, "draft" is
+ * filled and shown as something to read first.
+ */
+const EXACT = new Map();
+/** What a held window did with each field, by fieldKeys() key: { value, mark } — mark "todo" is left to the person. */
+const PUT = new Map();
 
 /* ------------------------------------------------------------------ */
 /* Answer rules                                                        */
@@ -210,10 +276,94 @@ function yearsFor(label) {
   if (/react/.test(l)) return String(PROFILE.yearsReact);
   if (/typescript/.test(l)) return String(PROFILE.yearsTypescript);
   if (/node|nest|backend|back-end/.test(l)) return String(PROFILE.yearsNode);
-  if (/llm|ai|openai|anthropic|genai|prompt/.test(l)) return "3";
+  if (/llm|\bai\b|openai|anthropic|genai|prompt/.test(l)) return "3"; // "ai" as a word: not the one in "maintaining"
   if (/lead|leadership|manag/.test(l)) return "2";
   if (/angular|vue|\.net|java\b|python|php|c#|golang|mobile|ios|android|flutter/.test(l)) return "0";
   return String(PROFILE.yearsExperience);
+}
+
+/**
+ * Whether a label is a question somebody wrote ("Have you used React in
+ * production?") and not a field's name ("Phone", "LinkedIn profile", "Years of
+ * experience with React"): it ends in a question mark, opens the way a
+ * question or a request does, or runs longer than a name does.
+ *
+ * An --auto run treats the two differently. A named field is answered from the
+ * profile by the rules below. A question is answered the way the person has
+ * answered that very question on a form they sent themselves (EXACT), and
+ * otherwise only where the answer is the same whatever the wording: who they
+ * are and where, pay and notice, whether they applied here before, where they
+ * heard of the job, and "prefer not to say" for a demographic one. The rest of
+ * the rules key on a word — "have you used" picks No, "years" picks a number —
+ * and a wrong No to "Have you used TypeScript?" would go with nobody seeing it.
+ * A held window keeps the question a rule answered, once the person has sent
+ * it as it was (holdWindow keep): from then on it is theirs.
+ */
+function isAsked(label) {
+  const text = String(label ?? "").toLowerCase().replace(/\(\s*(required|optional|wymagane|opcjonalne)\s*\)|\*/g, " ").replace(/\s+/g, " ").trim();
+  if (!text) return false;
+  return text.includes("?")
+    || /^(do|does|did|are|is|was|were|have|has|had|will|would|can|could|should|may|might|what|what's|which|why|how|when|where|who|whose|please|tell|describe|explain|czy|jak|jaki|jaka|jakie|ile|kiedy|dlaczego|co|gdzie|opisz|podaj|prosz)\b/.test(text)
+    || text.split(" ").length > 6;
+}
+
+const APPLIED_BEFORE = /previously applied|have you (ever )?applied|applied (to|with|at) (us|this company|.* before)|aplikował/;
+/** "Have you applied here before?": the funnel knows. */
+function appliedBefore(isChoice) {
+  if (PRIOR.length === 0) return isChoice ? { kind: "select", prefer: [/^no\b/i] } : { kind: "text", value: "No" };
+  const last = PRIOR[0];
+  return isChoice
+    ? { kind: "select", prefer: [/^yes\b/i] }
+    : { kind: "text", value: `Yes — ${last.title} (${String(last.applied_at).slice(0, 7)})` };
+}
+const heardFrom = (isChoice) =>
+  (isChoice ? { kind: "select", prefer: [/job board/i, /linkedin/i, /indeed/i, /other/i, /internet|online|search/i] } : { kind: "text", value: PROFILE.heardFrom });
+
+const DEMOGRAPHIC = /gender|sex\b|płeć|race|ethnic|veteran|disabilit|orientation|religion|transgender|identify as/;
+/** A demographic question: "prefer not to say" where it is offered, nothing where it is not. */
+const declineAnswer = (isChoice) =>
+  (isChoice ? { kind: "select", prefer: [/decline|prefer not|do not wish|rather not|choose not|nie chcę/i] } : { kind: "skip" });
+
+const ASKS_PAY = /salary|compensation|remuneration|wynagrodzen|stawk|expected (pay|rate|income)|pay expectation|rate expectation|expected rate|daily rate|hourly rate|monthly rate|financial expectation|oczekiwan/;
+function payAnswer(l, control, isChoice, type) {
+  const opts = (control.options ?? []).join(" | ");
+  if (isChoice && /dollar|euro|zloty|złoty|pln|usd/i.test(opts)) return { kind: "select", prefer: [/polish|pln|zł/i, /^us dollar|usd/i, /euro|eur/i] };
+  if (isChoice && /monthly|yearly|hourly/i.test(opts)) return { kind: "select", prefer: [/monthly/i, /yearly|annual/i] };
+  // Range options: a gross UoP range sits higher than the net B2B one.
+  const ranges = contractFor(l) === "uop" ? [/3[0-5]/, /2[89]/] : [/25|27|28|30/i, /20/];
+  return isChoice ? { kind: "select", prefer: ranges } : { kind: "text", value: salaryFor(l, type) };
+}
+
+function noticeAnswer(isChoice, type) {
+  if (type === "date") return { kind: "text", value: new Date(Date.now() + 14 * 86_400_000).toISOString().slice(0, 10) };
+  return isChoice ? { kind: "select", prefer: [/2 weeks|two weeks|14 days|2 tygodnie/i, /immediately|asap|right away|now|natychmiast/i, /1 month|one month|30 days|1 miesiąc|30 dni/i, /less than/i] } : { kind: "text", value: PROFILE.noticePeriod };
+}
+
+/**
+ * An --auto run's answer to a question somebody wrote (isAsked), where the
+ * person has not answered that question before: only what is the same however
+ * it is worded, and each by words that mean it — "phone" alone would type a
+ * phone number into "Have you built a phone app?".
+ */
+function askedAnswer(l, control, isChoice, type) {
+  if (!isChoice) {
+    const text = (value) => ({ kind: "text", value });
+    if (/\byour (first|given) name\b|\bimię\b/.test(l) && !/nazwisko|last name|surname/.test(l)) return text(PROFILE.firstName);
+    if (/\byour (last|family) name\b|\byour surname\b|\bnazwisko\b/.test(l) && !/imię|first name/.test(l)) return text(PROFILE.lastName);
+    if (/\byour (full )?name\b|imię i nazwisko/.test(l)) return text(PROFILE.fullName);
+    if (/\byour e-?mail\b|\be-?mail address\b|adres e-?mail/.test(l)) return text(PROFILE.email);
+    if (/\byour (phone|telephone|mobile)\b|\b(phone|telephone|mobile) number\b|numer telefonu/.test(l)) return text(PROFILE.phone);
+    if (/\byour linkedin\b|\blinkedin (profile|url|link|page)\b|\b(link|url) to your linkedin\b/.test(l)) return text(PROFILE.linkedin);
+    if (/\byour github\b|\bgithub (profile|url|link|page)\b|\b(link|url) to your github\b/.test(l)) return text(PROFILE.github);
+    if (/\byour (portfolio|website|personal (site|page))\b|\b(portfolio|website) (url|link)\b/.test(l)) return text(PROFILE.portfolio);
+    if (/\bwhere are you (currently |now )?(based|located|living)\b|\bwhere do you (currently )?live\b|\byour current (location|city)\b|\bwhich (city|country) (do you live|are you (based|located)) in\b/.test(l)) return { kind: "text", value: PROFILE.location, autocomplete: true };
+  }
+  if (ASKS_PAY.test(l)) return payAnswer(l, control, isChoice, type);
+  if (/notice period|okres wypowiedzenia|when (can|could) you start|start date|available (from|to start)|how soon|dostępność/.test(l)) return noticeAnswer(isChoice, type);
+  if (APPLIED_BEFORE.test(l)) return appliedBefore(isChoice);
+  if (/how did you (hear|find|learn)|where did you (hear|find)|skąd/.test(l)) return heardFrom(isChoice);
+  if (DEMOGRAPHIC.test(l)) return declineAnswer(isChoice);
+  return null;
 }
 
 /**
@@ -228,6 +378,17 @@ function answerFor(label, control, extra) {
   const l = label.toLowerCase().replace(/\s+/g, " ");
   const { type, tag } = control;
   const isChoice = tag === "select" || type === "radio" || control.role === "combobox" || control.role === "listbox";
+
+  // The answer given to this exact question before, or a draft for it.
+  const exact = EXACT.get(label);
+  if (exact && type !== "file" && type !== "checkbox") {
+    // The whole option first, so "No" does not pick "No preference".
+    if (isChoice) return { kind: "select", prefer: [new RegExp(`^\\s*${escape(exact.value.trim())}\\s*$`, "i"), new RegExp(escape(exact.value.trim()), "i")], mark: exact.mark };
+    return { kind: "text", value: exact.value, mark: exact.mark };
+  }
+  // Sent unread: a box for a long answer takes only the person's own answer to this question.
+  if (AUTO && (tag === "textarea" || control.contenteditable) && !LONG_FROM_PROFILE.test(l)) return null;
+  const strict = AUTO && isAsked(label);
 
   // User-supplied overrides win: --answers { "label substring": "value" }.
   for (const [key, value] of Object.entries(extra)) {
@@ -245,16 +406,20 @@ function answerFor(label, control, extra) {
   if (type === "file") return /cover|list motywacyjny|portfolio|other|additional/.test(l) && !/resume|cv|curriculum/.test(l) ? { kind: "skip" } : { kind: "file" };
 
   // Consent phrased as a question with a Yes/No dropdown or radio.
-  if (isChoice && /consent|privacy|gdpr|rodo|agree|accept|acknowledge|terms|policy|zgod|regulamin|processing|i have read|i.?m ok with|i confirm/.test(l) && !/sponsor|visa|relocat/.test(l)) {
+  if (isChoice && /consent|privacy|gdpr|rodo|agree|accept|acknowledge|terms|policy|zgod|regulamin|processing|i have read|i.?m ok with|i confirm/.test(l) && !/sponsor|visa|relocat/.test(l) && (!AUTO || DATA_CONSENT.test(l))) {
     return { kind: "select", prefer: [/^yes\b/i, /agree|accept|consent|confirm/i, /^tak\b/i] };
   }
 
   if (type === "checkbox") {
-    if (/newsletter|marketing|future (roles|opportunities|positions)|talent pool|other recruitment|keep my (data|cv)|further recruitment|przyszł|kolejn/.test(l)) return control.required ? { kind: "check" } : { kind: "skip" };
-    if (/consent|privacy|gdpr|rodo|agree|accept|acknowledge|terms|policy|zgod|regulamin|wyrażam|oświadczam|i have read|processing|i.?m ok with|i am ok with|i confirm|i authori[sz]e|i allow|permission to/.test(l)) return { kind: "check" };
+    // Sent unread, a required box is ticked only when it is a consent about data or terms: the rest is the person's to tick.
+    if (/newsletter|marketing|future (roles|opportunities|positions)|talent pool|other recruitment|keep my (data|cv)|further recruitment|przyszł|kolejn/.test(l)) return !control.required ? { kind: "skip" } : AUTO ? null : { kind: "check" };
+    if (/consent|privacy|gdpr|rodo|agree|accept|acknowledge|terms|policy|zgod|regulamin|wyrażam|oświadczam|i have read|processing|i.?m ok with|i am ok with|i confirm|i authori[sz]e|i allow|permission to/.test(l) && (!AUTO || DATA_CONSENT.test(l))) return { kind: "check" };
     if (/follow/.test(l)) return { kind: "skip" };
-    return control.required ? { kind: "check" } : null;
+    return control.required && !AUTO ? { kind: "check" } : null;
   }
+
+  // Sent unread, a question somebody wrote gets none of the rules below: isAsked() says why.
+  if (strict) return askedAnswer(l, control, isChoice, type);
 
   if (/first ?name|given name|^imię$|forename/.test(l)) return { kind: "text", value: PROFILE.firstName };
   if (/last ?name|surname|family name|nazwisko/.test(l)) return { kind: "text", value: PROFILE.lastName };
@@ -280,22 +445,10 @@ function answerFor(label, control, extra) {
   if (/current (title|role|position|job)|job title|headline|stanowisko/.test(l)) return { kind: "text", value: PROFILE.currentTitle };
   if (/pronoun/.test(l)) return { kind: "skip" };
   if (/date of birth|birth|^age$|wiek/.test(l)) return null;
-  if (/gender|sex\b|płeć|race|ethnic|veteran|disabilit|orientation|religion|transgender|identify as/.test(l)) {
-    return isChoice ? { kind: "select", prefer: [/decline|prefer not|do not wish|rather not|choose not|nie chcę/i] } : { kind: "skip" };
-  }
+  if (DEMOGRAPHIC.test(l)) return declineAnswer(isChoice);
 
-  if (/salary|compensation|remuneration|wynagrodzen|stawk|expected (pay|rate|income)|pay expectation|rate expectation|expected rate|daily rate|hourly rate|monthly rate|financial expectation|oczekiwan/.test(l)) {
-    const opts = (control.options ?? []).join(" | ");
-    if (isChoice && /dollar|euro|zloty|złoty|pln|usd/i.test(opts)) return { kind: "select", prefer: [/polish|pln|zł/i, /^us dollar|usd/i, /euro|eur/i] };
-    if (isChoice && /monthly|yearly|hourly/i.test(opts)) return { kind: "select", prefer: [/monthly/i, /yearly|annual/i] };
-    // Range options: a gross UoP range sits higher than the net B2B one.
-    const ranges = contractFor(l) === "uop" ? [/3[0-5]/, /2[89]/] : [/25|27|28|30/i, /20/];
-    return isChoice ? { kind: "select", prefer: ranges } : { kind: "text", value: salaryFor(l, type) };
-  }
-  if (/notice period|okres wypowiedzenia|availability|available (from|to start)|start date|earliest|when (can|could) you start|kiedy|how soon|how much notice|notice (you )?(must|need|have to)|dostępność/.test(l)) {
-    if (type === "date") return { kind: "text", value: new Date(Date.now() + 14 * 86_400_000).toISOString().slice(0, 10) };
-    return isChoice ? { kind: "select", prefer: [/2 weeks|two weeks|14 days|2 tygodnie/i, /immediately|asap|right away|now|natychmiast/i, /1 month|one month|30 days|1 miesiąc|30 dni/i, /less than/i] } : { kind: "text", value: PROFILE.noticePeriod };
-  }
+  if (ASKS_PAY.test(l)) return payAnswer(l, control, isChoice, type);
+  if (/notice period|okres wypowiedzenia|availability|available (from|to start)|start date|earliest|when (can|could) you start|kiedy|how soon|how much notice|notice (you )?(must|need|have to)|dostępność/.test(l)) return noticeAnswer(isChoice, type);
   if (/years? (of )?(professional |commercial |relevant |work )?(experience|exp)|how many years|lat doświadczenia|experience \(years\)/.test(l)) {
     const years = yearsFor(l);
     return isChoice ? { kind: "select", prefer: [new RegExp(`^${years}\\b`), /5\s*\+|more than 5|5-10|6-10|7-10|8\+|10\+/i, /\+/] } : { kind: "text", value: years };
@@ -326,18 +479,13 @@ function answerFor(label, control, extra) {
     return { kind: "select", prefer: [/^yes\b/i, /poland/i, /eu citizen|eu work permit|valid work permit|permit/i] };
   }
   if (/relocat|przeprowadz/.test(l)) return { kind: "select", prefer: [/^no\b/i, /not willing/i] };
-  if (/work remotely|remote work|working remotely|comfortable (with )?remote|fully remote/.test(l)) return { kind: "select", prefer: [/^yes\b/i] };
-  if (/previously applied|have you (ever )?applied|applied (to|with|at) (us|this company|.* before)|aplikował/.test(l)) {
-    if (PRIOR.length === 0) return isChoice ? { kind: "select", prefer: [/^no\b/i] } : { kind: "text", value: "No" };
-    const last = PRIOR[0];
-    return isChoice
-      ? { kind: "select", prefer: [/^yes\b/i] }
-      : { kind: "text", value: `Yes — ${last.title} (${String(last.applied_at).slice(0, 7)})` };
-  }
+  // Not where the question is about an office: "…from our office 3 days a week (not fully remote)?" is not a Yes.
+  if (/work remotely|remote work|working remotely|comfortable (with )?remote|fully remote/.test(l) && !/office|on-?site|hybrid|biur|stacjonarn/.test(l)) return { kind: "select", prefer: [/^yes\b/i] };
+  if (APPLIED_BEFORE.test(l)) return appliedBefore(isChoice);
   if (/previously (worked|employed)|have you (ever )?(worked|been employed)|former employee|wcześniej/.test(l)) return { kind: "select", prefer: [/^no\b/i] };
   if (/have you used|used (a|our|any) .*product|customer of|current(ly)? (a )?(customer|user)/.test(l)) return { kind: "select", prefer: [/^no\b/i] };
   if (/currently (employed|working)|are you employed/.test(l)) return { kind: "select", prefer: [/^yes\b/i] };
-  if (/how did you (hear|find|learn)|where did you (hear|find)|source|skąd/.test(l)) return isChoice ? { kind: "select", prefer: [/job board/i, /linkedin/i, /indeed/i, /other/i, /internet|online|search/i] } : { kind: "text", value: PROFILE.heardFrom };
+  if (/how did you (hear|find|learn)|where did you (hear|find)|(?<!open[- ])source(?! code)|skąd/.test(l)) return heardFrom(isChoice);
   if (/contract|employment type|form of (cooperation|employment|collaboration)|umow|b2b|cooperation model|rodzaj umowy/.test(l)) {
     return isChoice ? { kind: "select", prefer: [/umowa o prac|employment contract|permanent|full[- ]time employee|uop/i, /b2b|contract/i, /either|any|no preference|both/i] } : { kind: "text", value: PROFILE.contractPreference.join(" or ") };
   }
@@ -347,7 +495,7 @@ function answerFor(label, control, extra) {
   if (/cover letter|motivation|list motywacyjny|message to|why (do you want|are you interested|this role|us)|tell us (about|why)|additional (information|comments|notes)|anything else|introduce yourself|about yourself|comments|note to|^enter manually$/.test(l)) {
     return tag === "textarea" || control.contenteditable ? { kind: "text", value: extra.__cover ?? "" } : type === "file" ? { kind: "skip" } : null;
   }
-  if (/consent|privacy|gdpr|rodo|i.?m ok with|i agree|i confirm|processing my/.test(l) && !/sponsor|visa|relocat/.test(l)) {
+  if (/consent|privacy|gdpr|rodo|i.?m ok with|i agree|i confirm|processing my/.test(l) && !/sponsor|visa|relocat/.test(l) && (!AUTO || DATA_CONSENT.test(l))) {
     return isChoice ? { kind: "select", prefer: [/^yes\b/i, /agree|accept|consent|confirm/i] } : { kind: "text", value: "Yes" };
   }
   if (/full[- ]time|part[- ]time|hours per week|availability per week/.test(l)) return isChoice ? { kind: "select", prefer: [/full/i, /40/] } : { kind: "text", value: "Full-time (40h/week)" };
@@ -453,11 +601,18 @@ const SCAN = `(scopeSelector) => {
     }
     return "";
   };
+  // A label wrapped around its dropdown or text box reads with every option, or with what was typed: its own words only.
+  const labelText = (l) => {
+    if (!l.querySelector("select, textarea")) return textOf(l);
+    const copy = l.cloneNode(true);
+    for (const inner of copy.querySelectorAll("select, textarea")) inner.remove();
+    return clean(copy.textContent);
+  };
   const labelOf = (el, max = 200) => {
     let t = "";
     if ((el.getAttribute("type") || "").toLowerCase() === "file") t = fileLabelOf(el);
-    if (!t && el.id) { try { const l = scope.querySelector('label[for="' + CSS.escape(el.id) + '"]'); if (l) t = textOf(l); } catch {} }
-    if (!t) { const l = el.closest("label"); if (l) t = textOf(l); }
+    if (!t && el.id) { try { const l = scope.querySelector('label[for="' + CSS.escape(el.id) + '"]'); if (l) t = labelText(l); } catch {} }
+    if (!t) { const l = el.closest("label"); if (l) t = labelText(l); }
     if (!t && el.getAttribute("aria-labelledby")) t = el.getAttribute("aria-labelledby").split(/\\s+/).map((i) => textOf(document.getElementById(i))).join(" ");
     if (!t) t = clean(el.getAttribute("aria-label"));
     if (!t && el.getAttribute("data-qa")) t = clean(el.getAttribute("data-qa"));
@@ -525,7 +680,22 @@ const SCAN = `(scopeSelector) => {
     // passing); a question nobody could answer is reported whole, for the person and for Claude's draft.
     // A radio group's label is never cut.
     const question = label.length >= 200 && type !== "radio" && el.getAttribute("role") !== "radio" ? labelOf(el, 1000) : label;
-    out.push({ idx: n, tag: el.tagName.toLowerCase(), type, role, name: el.name || (pressed ? (el.closest("[data-field-path]")?.getAttribute("data-field-path") || label) : ""), id: el.id || "", label, question, optionLabel, required, options, checked: !!el.checked || el.getAttribute("aria-pressed") === "true", value: el.value || "", contenteditable: el.getAttribute("contenteditable") === "true" });
+    // What the field shows as its answer where that is not its value: a select's chosen option, the
+    // value a react-select draws beside its (empty) input, an editable block's text.
+    let shown = "";
+    if (el.tagName === "SELECT") shown = el.selectedIndex > 0 || (el.selectedOptions[0] && el.selectedOptions[0].value) ? clean(el.selectedOptions[0]?.textContent) : "";
+    else if (el.getAttribute("contenteditable") === "true") shown = clean(el.innerText).slice(0, 5000);
+    else if (role === "combobox") {
+      let p = el.parentElement;
+      for (let i = 0; i < 4 && p && !shown; i += 1) {
+        const single = p.querySelector('[class*="single-value" i], [class*="singleValue" i], [class*="selected-value" i], [class*="selectedValue" i]');
+        if (single) shown = clean(single.textContent);
+        p = p.parentElement;
+      }
+    }
+    // A password is never read out of the page.
+    const value = type === "password" ? "" : el.value || "";
+    out.push({ idx: n, tag: el.tagName.toLowerCase(), type, role, name: el.name || (pressed ? (el.closest("[data-field-path]")?.getAttribute("data-field-path") || label) : ""), id: el.id || "", label, question, optionLabel, required, options, checked: !!el.checked || el.getAttribute("aria-pressed") === "true", value, shown, contenteditable: el.getAttribute("contenteditable") === "true" });
     n += 1;
   }
   return out;
@@ -540,7 +710,90 @@ const scanControls = new Function(`return (${SCAN})`)();
 
 let keys = null; // the Page whose keyboard/mouse we drive, even when filling inside an iframe
 
-async function fillControls(page, scopeSelector, extra, report) {
+const isRadio = (c) => c.type === "radio" || c.role === "radio";
+const isTick = (c) => isRadio(c) || c.type === "checkbox" || c.role === "checkbox";
+/** Nothing in it yet: no text, no tick, no choice drawn beside it. (A tick box's `value` is what it would send, ticked or not.) */
+const isEmpty = (c) => (isTick(c) ? !c.checked : !c.value && !c.shown);
+
+/**
+ * A name for each control that survives a re-render: its label and which of
+ * the same-labelled controls it is; a radio group is one field. Ids are no
+ * use here: react-select makes up a new one on every mount.
+ */
+function fieldKeys(controls) {
+  const nth = new Map();
+  return controls.map((c) => {
+    if (isRadio(c)) return `radio:${c.name || c.label}`;
+    const label = c.label || c.optionLabel || "";
+    const n = nth.get(label) ?? 0;
+    nth.set(label, n + 1);
+    return `${label}#${n}`;
+  });
+}
+
+/** The answers the dashboard holds for these controls' exact questions, into EXACT. A dashboard that is down knows none. */
+async function loadKnown(controls) {
+  const asked = [];
+  const groups = new Set();
+  for (const c of controls) {
+    if (c.type === "file" || c.type === "checkbox" || c.type === "password" || !c.label || EXACT.has(c.label)) continue;
+    if (isRadio(c)) {
+      const group = c.name || c.label;
+      if (groups.has(group)) continue;
+      groups.add(group);
+      asked.push({ label: c.label, type: "radio", options: controls.filter((x) => isRadio(x) && (x.name || x.label) === group).map((x) => x.optionLabel) });
+    } else {
+      asked.push({ label: c.label, type: c.role === "combobox" ? "combobox" : c.type, options: c.options ?? [] });
+    }
+  }
+  if (asked.length === 0) return;
+  try {
+    const response = await fetch(DASHBOARD + "/api/answers/known", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ company: flags.company, controls: asked }),
+      signal: AbortSignal.timeout(5000),
+    });
+    const { answers = {} } = await response.json();
+    for (const [label, known] of Object.entries(answers)) {
+      // A longer answer comes back as a draft to read: only a held window has someone to read it.
+      if (known.reuse === "draft" && !HOLD) continue;
+      EXACT.set(label, { value: known.answer, mark: known.reuse === "draft" ? "draft" : "done" });
+    }
+  } catch {
+    // no dashboard, no memory: the rules still answer
+  }
+}
+
+/** Runs in the page: outlines what was filled, what is a draft and what is left (`state` null takes the outline off). */
+const applyMarks = ([scopeSelector, marks]) => {
+  const scope = scopeSelector ? document.querySelector(scopeSelector) : document;
+  if (!scope) return;
+  for (const { idx, state } of marks) {
+    const el = scope.querySelector(`[data-jh="${idx}"]`);
+    if (!el) continue;
+    const type = (el.getAttribute("type") || "").toLowerCase();
+    if (type === "file") continue;
+    let box = el;
+    if (type === "radio" || el.getAttribute("role") === "radio" || el.hasAttribute("aria-pressed")) {
+      box = el.closest("fieldset, [role=radiogroup], [data-field-path], .ashby-application-form-field-entry") || el.parentElement || el;
+    } else if (type === "checkbox" || el.getAttribute("role") === "checkbox") {
+      box = el.closest("label") || el.parentElement || el;
+    } else if (el.getBoundingClientRect().width < 40) {
+      // A react-select's input is a few pixels wide: the box drawn around it is the field.
+      box = el.closest('[class*="control" i], [class*="select" i]') || el.parentElement || el;
+    }
+    if (state) box.setAttribute("data-jh-fill", state);
+    else box.removeAttribute("data-jh-fill");
+  }
+};
+
+/**
+ * `opts.only(key, control, controls)`: fill just these (a held window's later
+ * passes touch only fields that appeared since, and never one that holds
+ * something).
+ */
+async function fillControls(page, scopeSelector, extra, report, opts = {}) {
   if (DEBUG) {
     const all = await page.evaluate(scanControls, scopeSelector ?? null);
     log(`  [scan] ${all.length} controls: ` + all.map((c) => `${c.tag}/${c.type}${c.required ? "*" : ""} "${(c.label || c.optionLabel || c.name).slice(0, 35)}"`).join(" · "));
@@ -560,18 +813,37 @@ async function fillControls(page, scopeSelector, extra, report) {
     }
   }
   const controls = await page.evaluate(scanControls, scopeSelector ?? null);
+  await loadKnown(controls);
   const scope = scopeSelector ? page.locator(scopeSelector) : page;
   const missing = [];
   const radioGroupsDone = new Set();
+  const fieldKey = fieldKeys(controls);
+  // A held window shows what happened to each field; drawn after the pass, in one go.
+  const marks = [];
 
-  for (const c of controls) {
+  for (const [at, c] of controls.entries()) {
+    if (opts.only && !opts.only(fieldKey[at], c, controls)) continue;
     const loc = scope.locator(`[data-jh="${c.idx}"]`).first();
     const label = c.label || c.optionLabel;
     const answer = answerFor(label, c, extra);
     // Once per field: the second pass refills what the first did, and the panel counts these lines.
-    const note = (what) => {
+    // `raw` is the whole answer as it went in (null when that cannot be told), `idx` the control drawn as filled.
+    const note = (what, raw = what, idx = c.idx) => {
       const line = `${label.slice(0, 50) || c.name || c.id} ← ${what}`;
       if (!report.includes(line)) report.push(line);
+      // Sent unread: the whole answer is kept, so the funnel can show what went (a file by its name).
+      if (AUTO) SENT.set(fieldKey[at], { label: label || c.name || c.id || "?", value: answer?.kind === "file" ? basename(PROFILE.cvPath) : String(raw ?? what) });
+      if (!HOLD) return;
+      const mark = answer?.mark === "draft" ? "draft" : "done";
+      marks.push({ idx, state: mark });
+      PUT.set(fieldKey[at], { value: raw, mark, label });
+    };
+    // A required field nothing here can answer: reported, and in a held window left to the person.
+    const lack = (entry) => {
+      missing.push(entry);
+      if (!HOLD || ["done", "draft"].includes(PUT.get(fieldKey[at])?.mark)) return;
+      marks.push({ idx: c.idx, state: "todo" });
+      PUT.set(fieldKey[at], { value: null, mark: "todo", label });
     };
 
     if (c.type === "radio" || c.role === "radio") {
@@ -587,17 +859,18 @@ async function fillControls(page, scopeSelector, extra, report) {
         }
       }
       if (pickIdx === null && group.every((x) => !x.checked)) {
-        missing.push({ label: c.label, question: c.question, type: "radio", options: group.map((x) => x.optionLabel) });
+        lack({ label: c.label, question: c.question, type: "radio", options: group.map((x) => x.optionLabel) });
       } else if (pickIdx !== null) {
         await scope.locator(`[data-jh="${pickIdx}"]`).first().click({ force: true }).catch(() => {});
-        note(group.find((x) => x.idx === pickIdx).optionLabel);
+        const picked = group.find((x) => x.idx === pickIdx).optionLabel;
+        note(picked, picked, pickIdx);
       }
       radioGroupsDone.add(key);
       continue;
     }
 
     if (!answer) {
-      if (c.required && !c.value && !c.checked) missing.push({ label, question: c.question, type: c.type, options: c.options.slice(0, 15) });
+      if (c.required && isEmpty(c)) lack({ label, question: c.question, type: c.type, options: c.options.slice(0, 15) });
       continue;
     }
     if (answer.kind === "skip") continue;
@@ -606,7 +879,7 @@ async function fillControls(page, scopeSelector, extra, report) {
       if (answer.kind === "file") {
         if (report.some((r) => r.endsWith("← CV"))) continue; // second pass: already attached
         await loc.setInputFiles(PROFILE.cvPath);
-        note("CV");
+        note("CV", null);
         // Boards that parse the CV (Breezy, SmartRecruiters, Teamtailor) prefill fields a few seconds later.
         await page.waitForTimeout(/breezy|smartrecruiters|teamtailor|\/jobs\/\d+/.test(page.url()) ? 7000 : 1500);
         // Ashby parses the CV and fills fields while "Parsing your resume…"
@@ -634,7 +907,7 @@ async function fillControls(page, scopeSelector, extra, report) {
           });
         }
         if (DEBUG) log(`  [check] "${label.slice(0, 40)}" → checked=${await loc.isChecked().catch(() => "?")}`);
-        note("☑");
+        note("☑", null);
       } else if (answer.kind === "select") {
         if (/-selectized$/.test(c.id)) {
           const pickSelectize = ([inputId, patterns]) => {
@@ -667,8 +940,8 @@ async function fillControls(page, scopeSelector, extra, report) {
               if (!picked) await keys.keyboard.press("Escape");
             }
           }
-          if (picked) { note(picked.slice(0, 40)); continue; }
-          if (c.required) missing.push({ label, question: c.question, type: "selectize" });
+          if (picked) { note(picked.slice(0, 40), picked); continue; }
+          if (c.required) lack({ label, question: c.question, type: "selectize" });
           continue;
         }
         if (c.tag === "select") {
@@ -677,7 +950,7 @@ async function fillControls(page, scopeSelector, extra, report) {
             chosen = c.options.find((o) => re.test(o));
             if (chosen) break;
           }
-          if (!chosen) { if (c.required) missing.push({ label, question: c.question, type: "select", options: c.options.slice(0, 15) }); continue; }
+          if (!chosen) { if (c.required) lack({ label, question: c.question, type: "select", options: c.options.slice(0, 15) }); continue; }
           await loc.selectOption({ label: chosen });
           note(chosen);
         } else {
@@ -712,12 +985,12 @@ async function fillControls(page, scopeSelector, extra, report) {
             if (chosenIdx >= 0) break;
           }
           if (DEBUG) log(`  [combobox] decide "${label.slice(0, 30)}": typed=${JSON.stringify(typed)} listed=${alreadyListed} texts=${JSON.stringify(texts.slice(0, 4))} chosen=${chosenIdx} prefer=${answer.prefer.map((r) => r.source).join(" ; ")}`);
-          if (chosenIdx >= 0) { await options.nth(chosenIdx).click({ force: true }); note(texts[chosenIdx].trim().slice(0, 40)); }
-          else if (texts.length === 0 && typed) { await keys.keyboard.press("Enter"); note(`⏎ ${typed}`); }
-          else { await keys.keyboard.press("Escape"); if (c.required) missing.push({ label, question: c.question, type: "combobox", options: texts.map((t) => t.trim()).slice(0, 15) }); }
+          if (chosenIdx >= 0) { await options.nth(chosenIdx).click({ force: true }); note(texts[chosenIdx].trim().slice(0, 40), texts[chosenIdx].trim()); }
+          else if (texts.length === 0 && typed) { await keys.keyboard.press("Enter"); note(`⏎ ${typed}`, null); }
+          else { await keys.keyboard.press("Escape"); if (c.required) lack({ label, question: c.question, type: "combobox", options: texts.map((t) => t.trim()).slice(0, 15) }); }
         }
       } else if (answer.kind === "text") {
-        if (!answer.value) { if (c.required) missing.push({ label, question: c.question, type: c.type }); continue; }
+        if (!answer.value) { if (c.required) lack({ label, question: c.question, type: c.type }); continue; }
         if (c.contenteditable) { await loc.click(); await keys.keyboard.type(answer.value); }
         else if (c.role === "combobox" || answer.autocomplete) {
           await loc.click();
@@ -730,13 +1003,14 @@ async function fillControls(page, scopeSelector, extra, report) {
         } else {
           await loc.fill(answer.value);
         }
-        note(answer.value.length > 40 ? answer.value.slice(0, 37) + "…" : answer.value);
+        note(answer.value.length > 40 ? answer.value.slice(0, 37) + "…" : answer.value, answer.value);
       }
     } catch (error) {
       report.push(`${label.slice(0, 50)} ✗ ${error.message.split("\n")[0].slice(0, 80)}`);
-      if (c.required) missing.push({ label, question: c.question, type: c.type, error: error.message.split("\n")[0] });
+      if (c.required) lack({ label, question: c.question, type: c.type, error: error.message.split("\n")[0] });
     }
   }
+  if (HOLD && marks.length > 0) await page.evaluate(applyMarks, [scopeSelector ?? null, marks]).catch(() => {});
   return missing;
 }
 
@@ -777,6 +1051,11 @@ function vendorOf(url) {
  * is opened; { closed, reason }; or null for a URL that is not a board's.
  */
 async function boardTarget(url) {
+  // A held window is not logged in to LinkedIn, and both of its apply routes need the login.
+  // An unattended run never goes there either: scripting the logged-in profile got it logged out.
+  if ((HOLD || AUTO) && /^https?:\/\/(?:[\w-]+\.)?linkedin\.com\//i.test(url)) {
+    return { byHand: true, reason: "LinkedIn takes an application only from a logged-in browser" };
+  }
   const justJoin = /^https?:\/\/(?:www\.)?justjoin\.it\/(?:[a-z]{2}\/)?job-offer\/([^/?#]+)/i.exec(url);
   if (justJoin) return justJoinTarget(url, decodeURIComponent(justJoin[1]));
   if (/^https?:\/\/(?:www\.)?nofluffjobs\.com\//i.test(url)) {
@@ -1047,7 +1326,9 @@ function sentNote(vendor) {
     cv = `${basename(PROFILE.cvPath)}@${statSync(PROFILE.cvPath).mtime.toISOString().slice(0, 10)}#${hash}`;
   } catch {}
   const cover = flags.cover === "auto" ? "auto" : flags.cover ? "custom" : "none";
-  return `sent: cv=${cv} cover=${cover} route=${vendor}`;
+  // by=me: the script filled the form and the person read it and sent it (--hold).
+  // by=auto: the dashboard sent it by itself, nobody read the form first (--auto).
+  return `sent: cv=${cv} cover=${cover} route=${vendor}${HOLD ? " by=me" : AUTO ? " by=auto" : ""}`;
 }
 
 /**
@@ -1065,6 +1346,8 @@ async function recordInFunnel(args, applyUrl, vendor) {
     salary: args.salary ?? null,
     postedAt: typeof args.posted === "string" ? args.posted : null,
     notes: sentNote(vendor),
+    // Sent unread: the answers that went are kept with the application, for the person to read after.
+    ...(AUTO ? { answers: [...SENT.values()] } : {}),
   };
   try {
     const response = await fetch(DASHBOARD + "/api/applications", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
@@ -1089,6 +1372,14 @@ async function recordInFunnel(args, applyUrl, vendor) {
  */
 async function emit(result, pretty = false) {
   const outcome = { ...result, applyUrl: result.applyUrl ?? result.url ?? formUrl ?? positional[0] };
+  // A held window's runner reads a line at a time; and nothing of it is an attempt to come
+  // back to — whatever the window could not do, the person is doing right now.
+  // An unattended run's caller reads one line too, and keeps the record of what did not go itself
+  // (with the questions as a list, which this route's one line of detail cannot hold).
+  if (HOLD || AUTO) {
+    console.log(JSON.stringify(outcome));
+    return;
+  }
   console.log(pretty ? JSON.stringify(outcome, null, 1) : JSON.stringify(outcome));
   // A closed posting needs nothing from me: it is not an attempt to come back to.
   if (outcome.result === "applied" || outcome.result === "dry-run" || outcome.result === "closed") return;
@@ -1114,6 +1405,521 @@ async function emit(result, pretty = false) {
   } catch (error) {
     log(`attempt not recorded (${error.message})`);
   }
+}
+
+/* ------------------------------------------------------------------ */
+/* The held window (--hold)                                            */
+/* ------------------------------------------------------------------ */
+
+/*
+ * The form is filled with what is known and the window is the person's: they
+ * read it, answer what is left, pass the CAPTCHA or type the e-mailed code if
+ * there is one, and press Submit. Nothing here presses a button that sends.
+ *
+ * While the window is open it is looked at every second and a half:
+ *   - a field that appeared since (the next step of a form, a question shown
+ *     by an earlier answer) is filled once, if it is still empty. A field
+ *     that holds something is never written to again;
+ *   - what each field holds is noted, so that when the form goes the answers
+ *     typed by hand can be kept (the dashboard's /api/answers/typed decides
+ *     which, src/form-answers.ts);
+ *   - the page itself reports the moment a form is submitted or a button that
+ *     sends is pressed, with the form as it stood (SUBMIT_HOOK). An
+ *     application counts as sent only after that, once that form is gone and
+ *     the page says so — a posting's own text may thank you for your interest.
+ *
+ * The outcomes: "applied" (recorded in the funnel, the window closes itself),
+ * "left" (the window was closed with nothing sent), "unsure" (Submit was
+ * pressed, then the window was closed and no confirmation was seen: the
+ * dashboard asks). Progress goes to stdout a JSON line at a time.
+ */
+
+const TICK_MS = 1500;
+// A form left open this long is not being filled in any more (JH_HOLD_MAX_MS: its test's person leaves sooner).
+const HOLD_MAX_MS = Number(process.env["JH_HOLD_MAX_MS"] ?? 150 * 60_000);
+/** A CAPTCHA or an e-mailed code may stand between Submit and the confirmation. */
+const SENT_WINDOW_MS = 10 * 60_000;
+const CLOSE_AFTER_MS = Number(process.env["JH_HOLD_CLOSE_MS"] ?? 8000);
+/** A page that replaced the form right after Submit and holds nothing more to fill: these words are enough there. */
+const THANKS = /thank(s| you)\b[^.!?\n]{0,60}(appl|interest|submi|time)|dzi[eę]kujemy|application[^.!?\n]{0,40}(received|submitted|sent)|we('ll| will) (be in touch|get back to you|review your application)|zg[łl]oszenie[^.!?\n]{0,30}(wys[łl]ane|przyj[eę]te)/i;
+const QUIET_WINDOW_MS = 3 * 60_000;
+const SAYS_SENT_URL = /confirmation|thank[-_]?you|submitted/i;
+const WANTS_ACCOUNT = /sign in to apply|log in to apply|create (an )?account to apply|create your account/i;
+
+const HOLD_WORDS = {
+  en: {
+    filling: "Filling in the form…",
+    filled: (n) => `${n} filled in`,
+    left: (n) => `${n} left to you`,
+    drafts: (n) => (n === 1 ? "1 draft to read" : `${n} drafts to read`),
+    drafting: (n) => (n === 1 ? "Claude is drafting 1 answer…" : `Claude is drafting ${n} answers…`),
+    yours: "Sending it is yours: nothing here presses Submit.",
+    next: "Next one",
+    hide: "Hide",
+    done: "Sent. It is in the funnel.",
+    closing: "This window closes itself.",
+  },
+  ru: {
+    filling: "Заполняю форму…",
+    filled: (n) => `заполнено: ${n}`,
+    left: (n) => `осталось тебе: ${n}`,
+    drafts: (n) => `черновиков прочитать: ${n}`,
+    drafting: (n) => `Claude пишет ответов: ${n}…`,
+    yours: "Отправляешь ты: кнопку отправки здесь ничто не нажимает.",
+    next: "К следующему",
+    hide: "Скрыть",
+    done: "Отправлено. Отклик в воронке.",
+    closing: "Окно закроется само.",
+  },
+};
+
+/**
+ * Installed in every page and frame of a held window before the page's own
+ * scripts: a submitted form, or a pressed button whose text says it sends,
+ * is told to Node at once with the controls as they stand — a moment later
+ * the page may be the confirmation.
+ */
+const SUBMIT_HOOK = `(() => {
+  if (window.__jhHooked) return;
+  // The page itself and an ATS's frame: a CAPTCHA's frame, a chat widget's or an ad's is none of this.
+  if (window.top !== window && !/ashbyhq\\.com|greenhouse\\.io|lever\\.co|workable\\.com|recruitee\\.com|teamtailor\\.com|breezy\\.hr|smartrecruiters\\.com|bamboohr\\.com|personio/i.test(location.hostname)) return;
+  window.__jhHooked = true;
+  const scan = ${SCAN};
+  const sends = new RegExp(${JSON.stringify(SUBMIT_BUTTON.source)}, "i");
+  const tell = () => { try { window.__jhSent(JSON.stringify(scan(null))); } catch (error) {} };
+  addEventListener("submit", tell, true);
+  addEventListener("click", (event) => {
+    const button = event.target && event.target.closest ? event.target.closest("button, input[type=submit], [role=button]") : null;
+    if (!button) return;
+    if (sends.test((button.innerText || button.value || button.getAttribute("aria-label") || "").trim())) tell();
+  }, true);
+})()`;
+
+/** Runs in the document that holds the form: the outlines' style. Through the CSSOM, which no page's CSP forbids. */
+const drawMarkStyle = () => {
+  if (window.__jhMarks) return;
+  window.__jhMarks = true;
+  try {
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync(
+      '[data-jh-fill="done"]{outline:2px solid rgba(63,208,143,.5)!important;outline-offset:2px!important}'
+        + '[data-jh-fill="draft"]{outline:2px solid #FF7A45!important;outline-offset:2px!important}'
+        + '[data-jh-fill="todo"]{outline:2px dashed #FF7A45!important;outline-offset:2px!important}',
+    );
+    document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+  } catch (error) {
+    // an old engine: the badge still counts
+  }
+};
+
+/** Runs in the window's top page: the badge in its corner. Drawn again after every navigation. */
+const drawBadge = ({ lines, tone, next, hide, jump }) => {
+  let off = false;
+  try { off = sessionStorage.getItem("jh-badge-off") === "1"; } catch (error) {}
+  let host = document.getElementById("jh-badge");
+  if (!host) {
+    host = document.createElement("div");
+    host.id = "jh-badge";
+    host.style.cssText = "all:initial;position:fixed;right:16px;bottom:16px;z-index:2147483647;";
+    const root = host.attachShadow({ mode: "open" });
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync(
+      ".b{font:13px/1.45 'Segoe UI',system-ui,sans-serif;color:#F4F2FA;background:#15161F;border:1px solid rgba(255,255,255,.1);"
+        + "border-radius:16px;padding:12px 14px;max-width:300px;box-shadow:0 12px 40px rgba(0,0,0,.45)}"
+        + ".t{font-weight:700;letter-spacing:.02em;color:#FFB08D;margin-bottom:4px}"
+        + ".b.done .t{color:#6BE0A6}.l{color:#CFCBDC}.l+.l{color:#8F8AA3;margin-top:2px}"
+        + ".row{display:flex;gap:8px;margin-top:10px}.row:empty{display:none}"
+        + "button{font:inherit;font-weight:600;border:0;border-radius:999px;padding:6px 12px;cursor:pointer}"
+        + ".n{background:#FF7A45;color:#1A110B}.x{background:rgba(255,255,255,.08);color:#CFCBDC}",
+    );
+    root.adoptedStyleSheets = [sheet];
+    const box = document.createElement("div");
+    box.className = "b";
+    root.appendChild(box);
+    host.__box = box;
+    document.documentElement.appendChild(host);
+  }
+  host.style.display = off && tone !== "done" ? "none" : "block";
+  const box = host.__box;
+  const key = JSON.stringify([lines, tone, next, jump]);
+  if (box.__key === key) return;
+  box.__key = key;
+  box.className = "b" + (tone === "done" ? " done" : "");
+  box.textContent = "";
+  const add = (tag, cls, text) => {
+    const el = document.createElement(tag);
+    el.className = cls;
+    el.textContent = text;
+    box.appendChild(el);
+    return el;
+  };
+  add("div", "t", "Job Hunt");
+  for (const line of lines) add("div", "l", line);
+  const row = add("div", "row", "");
+  if (jump && next) {
+    const go = document.createElement("button");
+    go.type = "button";
+    go.className = "n";
+    go.textContent = next;
+    go.addEventListener("click", () => {
+      const list = [...document.querySelectorAll('[data-jh-fill="todo"], [data-jh-fill="draft"]')];
+      if (list.length === 0) return;
+      window.__jhAt = ((window.__jhAt ?? -1) + 1) % list.length;
+      const el = list[window.__jhAt];
+      el.scrollIntoView({ block: "center", behavior: "smooth" });
+      const field = el.matches("input, textarea, select, [contenteditable=true]") ? el : el.querySelector("input, textarea, select, [contenteditable=true]");
+      if (field) field.focus({ preventScroll: true });
+    });
+    row.appendChild(go);
+  }
+  if (tone !== "done") {
+    const x = document.createElement("button");
+    x.type = "button";
+    x.className = "x";
+    x.textContent = hide;
+    x.addEventListener("click", () => {
+      host.style.display = "none";
+      try { sessionStorage.setItem("jh-badge-off", "1"); } catch (error) {}
+    });
+    row.appendChild(x);
+  }
+};
+
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+const sameText = (a, b) => String(a ?? "").replace(/\s+/g, " ").trim().toLowerCase() === String(b ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+const groupOf = (c) => c.name || c.label;
+/** Nothing chosen or written in the field `c` belongs to: for a radio, in its whole group. */
+const fieldEmpty = (c, all) => (isRadio(c) ? !all.some((x) => isRadio(x) && groupOf(x) === groupOf(c) && x.checked) : isEmpty(c));
+
+async function holdWindow(context, firstPage, applyUrl, extra) {
+  const words = HOLD_WORDS[flags.lang === "ru" ? "ru" : "en"];
+  const say = (event) => console.log(JSON.stringify(event));
+  let page = firstPage;
+  let closed = false;
+  /** A tab opened since the last look: the form may be there now. */
+  let newest = null;
+  context.on("close", () => { closed = true; });
+  context.on("page", (opened) => { newest = opened; });
+
+  /** What each field holds, by fieldKeys() key: the last thing seen in it, across a form's steps. */
+  const held = new Map();
+  /** When a form was last sent, and that form's labels (it is "gone" once most of them are). */
+  let sent = null;
+  let drafting = 0;
+  const draftsReady = [];
+  const asked = new Set();
+  const report = [];
+  /** The fields the window has shown so far, by key: one that turns up later is filled once. */
+  const seen = new Set();
+  /** The fields that first turned up after Submit was pressed: never read. */
+  const late = new Set();
+
+  const remember = (controls) => {
+    const names = fieldKeys(controls);
+    const groups = new Set();
+    for (const [at, c] of controls.entries()) {
+      if (["password", "file", "checkbox", "hidden"].includes(c.type) || c.role === "checkbox") continue;
+      const key = names[at];
+      // What a site asks after Submit is the boxes of an e-mailed code or a CAPTCHA's, not an answer to keep.
+      if (late.has(key)) continue;
+      if (sent && !seen.has(key) && !held.has(key)) { late.add(key); continue; }
+      if (isRadio(c)) {
+        if (groups.has(key)) continue;
+        groups.add(key);
+        const group = controls.filter((x) => isRadio(x) && groupOf(x) === groupOf(c));
+        const on = group.find((x) => x.checked);
+        if (on) held.set(key, { label: c.label, question: c.question, type: "radio", options: group.map((x) => x.optionLabel), value: on.optionLabel });
+        else held.delete(key);
+        continue;
+      }
+      const choice = c.tag === "select" || c.role === "combobox";
+      // A select's value is its option's code and a react-select's input is empty: what they show is the answer.
+      const value = c.tag === "select" ? c.shown : c.contenteditable ? c.shown : c.shown || c.value;
+      if (value) held.set(key, { label: c.label || c.optionLabel, question: c.question, type: choice ? (c.tag === "select" ? "select" : "combobox") : c.type, options: c.options ?? [], value });
+      else held.delete(key);
+    }
+  };
+
+  await context.exposeBinding("__jhSent", (source, json) => {
+    try {
+      const controls = JSON.parse(json);
+      const labels = [...new Set(controls.map((c) => c.label).filter(Boolean))];
+      // A form, not a search box or the box for an e-mailed code.
+      if (labels.length >= 3 && controls.filter((c) => !isEmpty(c)).length >= 2) {
+        remember(controls);
+        if (source.page && !source.page.isClosed()) page = source.page;
+        sent = { at: Date.now(), labels, url: page.url() };
+      } else if (sent) sent.at = Date.now(); // the code's own Submit, a CAPTCHA's: the same sending goes on
+    } catch {
+      // not ours
+    }
+  });
+  await context.addInitScript(SUBMIT_HOOK);
+
+  const ATS_FRAME = /ashbyhq\.com|greenhouse\.io|lever\.co|workable\.com|recruitee\.com|teamtailor\.com|breezy\.hr|smartrecruiters\.com|bamboohr\.com|personio/i;
+  const atsFrames = () => page.frames().filter((frame) => frame !== page.mainFrame() && ATS_FRAME.test(frame.url()));
+  /** Where the form is: the page, or an ATS's frame inside it when that holds more of it. */
+  const formDoc = async () => {
+    let best = { doc: page, controls: (await page.evaluate(scanControls, null).catch(() => null)) ?? [], framed: false };
+    for (const frame of atsFrames()) {
+      const inner = await frame.evaluate(scanControls, null).catch(() => null);
+      if (inner && inner.length > best.controls.length) best = { doc: frame, controls: inner, framed: true };
+    }
+    return best;
+  };
+  /** Everything the window says: the page and the frames a form may sit in. */
+  const pageText = async () => {
+    const read = (from) => from.evaluate(() => document.body?.innerText ?? "").catch(() => "");
+    const parts = [await read(page)];
+    for (const frame of atsFrames()) parts.push(await read(frame));
+    return parts.join("\n");
+  };
+  const phrases = (regex, text) => (text.match(new RegExp(regex.source, "gi")) ?? []).map((phrase) => phrase.toLowerCase().replace(/\s+/g, " "));
+  /** Words of thanks the window showed before anything was sent: the posting's own, not a confirmation. */
+  const stale = new Set();
+
+  const progress = () => {
+    const left = [];
+    let filled = 0;
+    let drafts = 0;
+    for (const put of PUT.values()) {
+      if (put.mark === "todo") left.push(put.label);
+      else if (put.mark === "done" || put.mark === "draft") {
+        filled += 1;
+        if (put.mark === "draft") drafts += 1;
+      }
+    }
+    return { filled, left, drafts, drafting };
+  };
+  let lastSaid = "";
+  const tell = (event) => {
+    const now = { ...progress(), formUrl };
+    const line = JSON.stringify([event, now]);
+    if (line === lastSaid) return;
+    lastSaid = line;
+    say({ event, ...now });
+  };
+  const badge = async (state, framed = false) => {
+    const now = progress();
+    const lines =
+      state === "filling"
+        ? [words.filling]
+        : state === "done"
+          ? [words.done, words.closing]
+          : [
+              [words.filled(now.filled), now.left.length ? words.left(now.left.length) : "", now.drafts ? words.drafts(now.drafts) : ""].filter(Boolean).join(" · "),
+              ...(now.drafting ? [words.drafting(now.drafting)] : []),
+              words.yours,
+            ];
+    await page
+      .evaluate(drawBadge, { lines, tone: state, next: words.next, hide: words.hide, jump: !framed && now.left.length + now.drafts > 0 })
+      .catch(() => {});
+  };
+
+  /** Claude's drafts for the questions nothing answered; they are put in by the next look at the form. */
+  const askDrafts = (lacking) => {
+    const questions = lacking
+      // A question, not a control that broke under the fill, a box to tick or a secret.
+      .filter((m) => m.label && !m.error && !asked.has(m.label) && !["file", "checkbox", "password", "date"].includes(m.type) && !/password|captcha|verification code|security code/i.test(m.label))
+      .slice(0, 12)
+      .map((m) => ({ label: m.label, question: m.question || m.label, options: m.options ?? [] }));
+    if (questions.length === 0) return;
+    for (const q of questions) asked.add(q.label);
+    drafting += questions.length;
+    void (async () => {
+      try {
+        const response = await fetch(DASHBOARD + "/api/apply/drafts", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ key: flags.key ?? "", company: flags.company, title: flags.title, questions }),
+          signal: AbortSignal.timeout(200_000),
+        });
+        const { answers = {}, error } = await response.json();
+        if (error) log(`drafts: ${error}`);
+        const labels = new Set();
+        for (const [label, text] of Object.entries(answers)) {
+          if (typeof text !== "string" || !text.trim()) continue;
+          EXACT.set(label, { value: text.trim(), mark: "draft" });
+          labels.add(label);
+        }
+        if (labels.size > 0) draftsReady.push(labels);
+      } catch (error) {
+        log(`drafts: ${error.message}`);
+      } finally {
+        drafting -= questions.length;
+      }
+    })();
+  };
+
+  /** What the person wrote by hand, sent to the dashboard to keep. How many it kept. */
+  const keep = async () => {
+    const typed = [];
+    for (const [key, field] of held) {
+      const put = PUT.get(key);
+      // Filled here and left as it was: nothing of the person's in it — except a question a rule
+      // answered. Read and sent as it was, that answer is the person's from now on, and the only
+      // way an unattended run will ever answer that question (isAsked).
+      const untouched = put && put.mark === "done" && (put.value === null || sameText(put.value, field.value));
+      if (untouched && (put.value === null || !isAsked(field.label))) continue;
+      typed.push({ label: field.label, question: field.question, type: field.type, options: field.options, answer: field.value });
+    }
+    if (typed.length === 0) return 0;
+    try {
+      const response = await fetch(DASHBOARD + "/api/answers/typed", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ company: flags.company, key: flags.key ?? "", typed }),
+        signal: AbortSignal.timeout(8000),
+      });
+      const { kept = 0 } = await response.json();
+      return kept;
+    } catch (error) {
+      log(`answers not kept (${error.message})`);
+      return 0;
+    }
+  };
+
+  /* ---- open the form and fill what is known ---- */
+  const failed = (error) => ({ ok: false, reason: error.message.split("\n")[0] });
+  keys = page;
+  let opened = await openForm(page, vendorOf(applyUrl), applyUrl).catch(failed);
+  // An "Apply" that opened the form in a tab of its own: the form is there.
+  if (newest && !newest.isClosed() && !closed) {
+    page = newest;
+    newest = null;
+    keys = page;
+    await page.waitForLoadState("domcontentloaded", { timeout: 20_000 }).catch(() => {});
+    opened = await openForm(page, vendorOf(page.url()), page.url()).catch(failed);
+  }
+  if (closed) { await emit({ result: "left" }); return 0; }
+  formUrl = page.url();
+  if (vendorOf(formUrl) === "portal") {
+    await emit({ result: "needs-account" });
+    return 4;
+  }
+  // No form to hold the window for: the posting opens in the person's own browser instead.
+  if (!opened.ok) {
+    await emit({ result: "no-form", reason: opened.reason });
+    return 4;
+  }
+  say({ event: "window", formUrl });
+  await badge("filling");
+
+  let first = await formDoc();
+  await first.doc.evaluate(drawMarkStyle).catch(() => {});
+  let lacking = await fillControls(first.doc, null, extra, report).catch((error) => { log(`fill: ${error.message.split("\n")[0]}`); return []; });
+  // Second pass: fields revealed by the first one (the CV parsed, a question an answer brought up).
+  if (lacking.length) lacking = await fillControls(first.doc, null, extra, report).catch(() => lacking);
+  if (closed) { await emit({ result: "left" }); return 0; }
+  // Nothing here could be filled: a page that wants an account first, or no application form at
+  // all. The person's own browser has their logins, and this window would only be in the way.
+  if (!report.some((line) => line.includes(" ← "))) {
+    const wantsAccount = WANTS_ACCOUNT.test(await page.content().catch(() => ""));
+    await emit(wantsAccount ? { result: "needs-account" } : { result: "no-form", reason: "nothing on the page could be filled" });
+    return 4;
+  }
+  first = await formDoc();
+  for (const name of fieldKeys(first.controls)) seen.add(name);
+  remember(first.controls);
+  askDrafts(lacking);
+  tell("handed");
+  await badge("handed", first.framed);
+
+  /* ---- the window is the person's; look in on it ---- */
+  const deadline = Date.now() + HOLD_MAX_MS;
+  let applied = false;
+  while (!closed && Date.now() < deadline) {
+    await sleep(TICK_MS);
+    if (closed) break;
+    if (page.isClosed()) {
+      const others = context.pages().filter((other) => !other.isClosed());
+      if (others.length === 0) break;
+      page = others.at(-1);
+    }
+    // A tab the form opened: the next step is there if it holds a form (and a privacy policy does not).
+    if (newest && !newest.isClosed() && newest !== page) {
+      const there = await newest.evaluate(scanControls, null).catch(() => []);
+      if (there.length >= 3) page = newest;
+    }
+    newest = null;
+    keys = page;
+    const { doc, controls, framed } = await formDoc();
+    remember(controls);
+    await doc.evaluate(drawMarkStyle).catch(() => {});
+
+    // A field left to the person that now holds something is theirs; emptied again, it is left again.
+    const names = fieldKeys(controls);
+    const marks = [];
+    for (const [at, c] of controls.entries()) {
+      const put = PUT.get(names[at]);
+      if (!put) continue;
+      const empty = fieldEmpty(c, controls);
+      if (put.mark === "todo" && !empty) { put.mark = "mine"; marks.push({ idx: c.idx, state: null }); }
+      else if (put.mark === "mine" && empty) { put.mark = "todo"; marks.push({ idx: c.idx, state: "todo" }); }
+    }
+    if (marks.length > 0) await doc.evaluate(applyMarks, [null, marks]).catch(() => {});
+
+    // Fields that were not there before, and the drafts that came: filled once, only while empty.
+    // (A lone box is a newsletter's or a search's, not a step of a form. And once Submit was pressed
+    // nothing new is filled: what turns up then is the e-mailed code's boxes, and "Enter the code
+    // sent to your e-mail" would get the e-mail address.)
+    const fresh = new Set(!sent && controls.length >= 2 ? names.filter((name, at) => !seen.has(name) && fieldEmpty(controls[at], controls)) : []);
+    const drafted = draftsReady.shift() ?? null;
+    if (fresh.size > 0 || drafted) {
+      // The person may be mid-sentence in another field: where they are is put back after the fill.
+      const spot = await doc.evaluateHandle(() => ({ el: document.activeElement, x: scrollX, y: scrollY })).catch(() => null);
+      const more = await fillControls(doc, null, extra, report, {
+        only: (name, c, all) => (fresh.has(name) || Boolean(drafted?.has(c.label))) && fieldEmpty(c, all),
+      }).catch(() => []);
+      if (spot) {
+        await spot
+          .evaluate(({ el, x, y }) => {
+            if (el && el !== document.body && el.isConnected && typeof el.focus === "function") el.focus({ preventScroll: true });
+            scrollTo(x, y);
+          })
+          .catch(() => {});
+        await spot.dispose().catch(() => {});
+      }
+      if (!sent) askDrafts(more);
+    }
+    for (const name of names) seen.add(name);
+
+    const text = await pageText();
+    const strong = phrases(SUCCESS, text);
+    const weak = phrases(THANKS, text);
+    if (!sent) {
+      for (const phrase of [...strong, ...weak]) stale.add(phrase);
+    } else if (Date.now() - sent.at < SENT_WINDOW_MS && !EMAIL_CODE.test(text)) {
+      // Sent: the form that was submitted is gone, and the window says so in words it did not show before.
+      const here = new Set(controls.map((c) => c.label));
+      const gone = sent.labels.filter((label) => here.has(label)).length < sent.labels.length / 2;
+      const isNew = (list) => list.some((phrase) => !stale.has(phrase));
+      const told = isNew(strong) || (SAYS_SENT_URL.test(page.url()) && !SAYS_SENT_URL.test(sent.url));
+      const quiet =
+        Date.now() - sent.at < QUIET_WINDOW_MS && controls.length <= 1 && isNew(weak) && (await collectErrors(page).catch(() => [])).length === 0;
+      if (gone && (told || quiet)) { applied = true; break; }
+    }
+    tell("handed");
+    await badge("handed", framed);
+  }
+
+  if (applied) {
+    // The funnel first: the application went out, whatever happens to the rest.
+    const funnel = await recordInFunnel(flags, applyUrl, vendorOf(formUrl ?? applyUrl));
+    const learned = await keep();
+    await emit({ result: "applied", funnel, learned, filled: progress().filled });
+    await badge("done");
+    for (let waited = 0; waited < CLOSE_AFTER_MS && !closed; waited += 250) await sleep(250);
+    return 0;
+  }
+  if (sent) {
+    // Submit was pressed with these answers in the form: they are the person's, sent or not.
+    const learned = await keep();
+    await emit({ result: "unsure", reason: "Submit was pressed, but no confirmation was seen before the window closed", learned });
+    return 3;
+  }
+  await emit({ result: "left" });
+  return 0;
 }
 
 /**
@@ -1173,6 +1979,12 @@ async function main() {
     await emit({ result: "needs-account", vendor, applyUrl });
     return 4;
   }
+  // Greenhouse answers a script's Submit with a code sent by e-mail: an unattended run stops before it.
+  const codeAhead = () => (AUTO && vendor === "greenhouse" ? { result: "needs-code", reason: "Greenhouse e-mails a code before it takes an application: this one is sent by hand", vendor } : null);
+  if (codeAhead()) {
+    await emit({ ...codeAhead(), applyUrl });
+    return 6;
+  }
   PRIOR = await loadPriorApplications(flags.company);
   if (PRIOR.length > 0) log(`${flags.company}: applied ${PRIOR.length}× before (${PRIOR.map((row) => "#" + row.id + " " + row.status).join(", ")})`);
   // This run's --answers file first, then the bank in profile.json; the first
@@ -1184,13 +1996,26 @@ async function main() {
   if (flags.cover === "auto") extra.__cover = autoCover(flags.company, flags.title, String(flags.stack ?? ""));
   else if (flags.cover) extra.__cover = existsSync(flags.cover) ? readFileSync(flags.cover, "utf8") : flags.cover;
 
-  const headed = Boolean(flags.headed) || vendor === "linkedin" || vendor === "greenhouse";
-  const profileDir = vendor === "linkedin" ? USER_DATA : USER_DATA_ATS;
+  // A held window is the person's to work in: on screen (--headless and JH_HOLD_HEADLESS are for its test), at the window's own size.
+  // An unattended run has nobody to show a window to.
+  const headed = HOLD ? !(flags.headless || process.env["JH_HOLD_HEADLESS"] === "1") : AUTO ? false : Boolean(flags.headed) || vendor === "linkedin" || vendor === "greenhouse";
+  const profileDir = typeof flags["profile-dir"] === "string" ? flags["profile-dir"] : vendor === "linkedin" ? USER_DATA : USER_DATA_ATS;
   mkdirSync(profileDir, { recursive: true });
-  const context = await chromium.launchPersistentContext(profileDir, { channel: "chrome", headless: !headed, viewport: { width: 1280, height: 1400 }, userAgent: headed ? undefined : UA });
+  const context = await chromium.launchPersistentContext(profileDir, { channel: "chrome", headless: !headed, viewport: HOLD ? null : { width: 1280, height: 1400 }, userAgent: headed ? undefined : UA });
   // A stuck click must fail in seconds, not hang the job for the batch's whole timeout.
   context.setDefaultTimeout(10_000);
   let page = context.pages()[0] ?? (await context.newPage());
+  if (HOLD) {
+    try {
+      return await holdWindow(context, page, applyUrl, extra);
+    } catch (error) {
+      // Mostly the window closed under a read; the runner tells "never opened" from "left" by what was said before.
+      log(`hold: ${error.message.split("\n")[0]}`);
+      return 1;
+    } finally {
+      await context.close().catch(() => {});
+    }
+  }
   const slug = `${flags.company}-${flags.title}`.replace(/[^a-z0-9]+/gi, "-").slice(0, 60).toLowerCase();
   // A moment first: a box ticked last is mid-transition, and cerebre's dry-run screenshot showed
   // both consents empty while they were checked (2026-10-24) — the screenshot is what I review.
@@ -1224,6 +2049,12 @@ async function main() {
       return opened.notRemote ? 5 : 4;
     }
     formUrl = page.url();
+    // The form turned out to be Greenhouse's: behind a short link, or embedded in the company's own page.
+    if (AUTO && (opened.frame || /greenhouse\.io/i.test(formUrl))) vendor = "greenhouse";
+    if (codeAhead()) {
+      await emit({ ...codeAhead(), url: formUrl });
+      return 6;
+    }
     const html = await page.content();
     if (/sign in to apply|log in to apply|create (an )?account to apply|create your account/i.test(html)) {
       await emit({ result: "needs-account", url: page.url() });
@@ -1240,6 +2071,13 @@ async function main() {
     let missing = [];
     let steps = 0;
     let submittedText = null;
+    // Sent unread: what the page said before Submit is the posting's own ("Thank you for your interest
+    // in this role"), and only words that were not there then count as a confirmation.
+    const phrasesOf = (text) => (text.match(new RegExp(SUCCESS.source, "gi")) ?? []).map((phrase) => phrase.toLowerCase().replace(/\s+/g, " "));
+    const readDoc = () => (opened.frame ?? page).evaluate(() => document.body?.innerText ?? "").catch(() => "");
+    let saidBefore = new Set();
+    let urlBefore = page.url();
+    let unsafe = false;
 
     // Multi-step forms (LinkedIn Easy Apply, some Workable/SmartRecruiters flows): fill, Next, repeat.
     while (steps < 12) {
@@ -1251,9 +2089,16 @@ async function main() {
       // Nothing answered and nothing asked: not a form (LinkedIn's Easy Apply dialog is one, whatever its first step holds).
       if (report.length === 0 && vendor !== "linkedin") break;
       if (flags["dry-run"]) break;
+      // Sent unread: not a form the script stumbled on (a field may hold half an answer), and not a
+      // page with a box or two — a newsletter's "Submit" is not an application.
+      if (AUTO && (report.some((line) => line.includes(" ✗ ")) || SENT.size < 3)) { unsafe = true; break; }
       const scoped = scope ? target.locator(scope) : target;
       const nextText = vendor === "linkedin" ? await clickButton(scoped, /^(next|continue|continue to next step|review|review your application)$/i) : null;
       if (nextText) { await page.waitForTimeout(1800); continue; }
+      saidBefore = new Set(phrasesOf(await readDoc()));
+      urlBefore = page.url();
+      // Said before the click: if the run dies from here on, its caller must not write "not sent".
+      if (AUTO) { submitPressed = true; console.log(JSON.stringify({ event: "submit" })); }
       submittedText = await clickButton(scoped, SUBMIT_BUTTON);
       if (!submittedText) {
         const typed = scoped.locator("form button[type=submit]:visible, form input[type=submit]:visible, button[type=submit]:visible").last();
@@ -1270,6 +2115,14 @@ async function main() {
       const file = await shot("missing");
       await emit({ result: "missing-answers", missing, filled: report, screenshot: file }, true);
       return 2;
+    }
+    if (unsafe) {
+      const stumbled = report.filter((line) => line.includes(" ✗ "));
+      const file = await shot("unsafe");
+      await emit(stumbled.length > 0
+        ? { result: "fill-failed", reason: stumbled.join("; ").slice(0, 400), filled: report, screenshot: file }
+        : { result: "no-form", reason: "too little on the page to be an application form", url: page.url(), screenshot: file });
+      return stumbled.length > 0 ? 3 : 4;
     }
     // Was reported as a dry run with zero fields — and the page then offered to submit it.
     if (report.length === 0 && vendor !== "linkedin") {
@@ -1292,6 +2145,8 @@ async function main() {
     // human check: the script never fetches it — the person types it into the open window.
     let success = false;
     let codeStep = false;
+    // Sent unread: the page thanked for the application while a form was still on it.
+    let thanked = false;
     let deadline = Date.now() + 18_000;
     while (Date.now() < deadline && !success) {
       await page.waitForTimeout(1500);
@@ -1310,16 +2165,35 @@ async function main() {
         continue;
       }
       if (codeStep && EMAIL_CODE.test(text) && formStillHere) continue; // still waiting for the person
-      if (SUCCESS.test(text) || /confirmation/i.test(page.url())) success = true;
+      // Sent unread, and the page answered Submit with a puzzle: nothing went, and the puzzle is the person's.
+      if (AUTO && (await page.locator('iframe[src*="recaptcha/api2/bframe"], iframe[src*="hcaptcha"][src*="challenge"], iframe[src*="challenges.cloudflare.com"]').first().isVisible().catch(() => false))) {
+        const file = await shot("captcha");
+        await emit({ result: "captcha", reason: "a CAPTCHA came up after Submit", filled: report, screenshot: file });
+        return 4;
+      }
+      if (AUTO) success = phrasesOf(text).some((phrase) => !saidBefore.has(phrase)) || (/confirmation/i.test(page.url()) && !/confirmation/i.test(urlBefore));
+      else if (SUCCESS.test(text) || /confirmation/i.test(page.url())) success = true;
       if (vendor === "linkedin" && /application sent|your application was sent/i.test(text)) success = true;
       // Greenhouse replaces the form with the confirmation; a form that is still there was not sent.
-      if (success && formStillHere && vendor !== "linkedin") success = false;
+      if (success && formStillHere && vendor !== "linkedin") { success = false; thanked = true; }
     }
     if (!success) {
       const errors = await collectErrors(page);
       const stillHasForm = (await (opened.frame ?? page).locator("form input[type=email], form input[type=file]").count()) > 0;
-      if (!stillHasForm && errors.length === 0) success = true; // form gone, no errors: accepted
-      else {
+      if ((!stillHasForm && (errors.length === 0 || AUTO)) || (AUTO && thanked && errors.length === 0)) {
+        // Form gone, no errors: accepted — when somebody reviews the run. Sent unread, the page's
+        // own words are the only proof: without them (whatever else the page shows where the form
+        // was), or with them beside a form that is still there, the person is asked whether it went.
+        if (AUTO) {
+          const file = await shot("unsure");
+          const reason = stillHasForm
+            ? "Submit was pressed and the page thanked for the application, but the form is still on it"
+            : "Submit was pressed and the form went away, but the page did not say the application was received";
+          await emit({ result: "unsure", reason, button: submittedText, filled: report, sent: [...SENT.values()], screenshot: file });
+          return 3;
+        }
+        success = true;
+      } else {
         const file = await shot("failed");
         await emit({ result: "submit-failed", button: submittedText, errors, filled: report, screenshot: file }, true);
         return 3;
@@ -1327,11 +2201,19 @@ async function main() {
     }
     const funnel = await recordInFunnel(flags, applyUrl, vendor);
     if (vendor === "linkedin") await clickButton(page, /^(done|dismiss|close)$/i);
-    await emit({ result: "applied", funnel, button: submittedText, filled: report });
+    await emit({ result: "applied", funnel, button: submittedText, filled: report, ...(AUTO ? { sent: [...SENT.values()] } : {}) });
     return 0;
   } finally {
     await context.close().catch(() => {});
   }
 }
 
-process.exit(await main());
+// An unattended run always says how it ended, and a failure after Submit is not "not sent".
+process.exit(await main().catch((error) => {
+  if (!AUTO) throw error;
+  const reason = String(error?.message ?? error).split("\n")[0].slice(0, 300);
+  console.log(JSON.stringify(submitPressed
+    ? { result: "unsure", reason: `Submit was pressed, then the run broke off: ${reason}`, applyUrl: formUrl ?? positional[0] }
+    : { result: "crashed", reason, applyUrl: formUrl ?? positional[0] }));
+  return 3;
+}));

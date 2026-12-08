@@ -54,6 +54,26 @@ process.stdin.on("end", () => {
     );
     return;
   }
+  // src/form-drafts.ts: the unanswered questions of a form, numbered between <form> and </form>.
+  // A question with options gets its last one (the first is often "Choose…"), one that says NO-DRAFT gets nothing.
+  const form = /<form>\n([\s\S]*?)\n<\/form>/.exec(prompt);
+  if (form) {
+    const answers = [];
+    const lines = form[1].split("\n");
+    for (const [at, line] of lines.entries()) {
+      const question = /^(\d+)\. (.*)$/.exec(line);
+      if (!question) continue;
+      const options = /^\s+Options: (.*)$/.exec(lines[at + 1] ?? "");
+      const answer = /NO-DRAFT/.test(question[2])
+        ? ""
+        : options
+          ? options[1].split(" | ").at(-1)
+          : `DRAFT: ${question[2].slice(0, 40)} — I built it with React and TypeScript, measured it, and shipped it to production.`;
+      answers.push({ n: Number(question[1]), answer });
+    }
+    reply({ answers });
+    return;
+  }
   const skip = /angular/i.test(prompt);
   const output = {
     workMode: "remote",

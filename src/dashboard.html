@@ -28,7 +28,10 @@
   hover), the posting with Claude's read inside it in the middle, a floating
   dock with Hide · Add to funnel · Discuss · Apply, and on the right what is
   known around the posting — the company, its copies on other boards, the
-  rules. "Apply" opens the posting in the browser; I apply there myself.
+  rules. "Apply" opens the employer's form in a Chrome window of its own, with
+  what is known filled in, and I send it there myself (src/apply-runner.ts);
+  the right column then shows what was filled and what is left to me. Where no
+  such form can be opened it is the posting in the browser, as it always was.
 
   Keys, on purpose few: Enter is "Apply", ↑ ↓ walk the queue. Nothing else,
   and no key is drawn on the page. Scrollbars are hidden everywhere; a list
@@ -409,6 +412,8 @@
   .box .pick:hover { background: var(--soft); color: var(--ink); }
   .box .pick .pts { width: 28px; height: 28px; border-radius: 9px; font-size: 11.5px; }
   .box .pick span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .box .name.sent { color: var(--good); }
+  .box .acts { display: flex; flex-wrap: wrap; gap: 6px 16px; }
   .needsyou { padding: 14px 18px; border-radius: 22px; background: var(--note-bg); color: var(--note); }
   .needsyou summary { cursor: pointer; font-weight: 600; font-size: 14px; }
   .needsyou ul { margin: 10px 0 0; padding-left: 18px; display: grid; gap: 6px; font-size: 13px; color: var(--ink-2); }
@@ -818,6 +823,7 @@
         <button type="button" data-sec="claude" aria-current="true">Claude</button>
         <button type="button" data-sec="rules">{{Rules}}</button>
         <button type="button" data-sec="memory">{{Companies & memory}}</button>
+        <button type="button" data-sec="forms">{{Forms}}</button>
         <button type="button" data-sec="search">{{Search}}</button>
         <button type="button" data-sec="app" id="setnav-app" hidden>{{App}}</button>
         <p>{{Queries and boards live in src/profile.ts; here you can only look.}}</p>
@@ -920,6 +926,20 @@
           <h4 class="sub">{{Company boards}}</h4>
           <p class="stat" id="mem-boards-stat"></p>
           <ul class="crithist" id="mem-boards"></ul>
+        </section>
+
+        <section class="sec" data-sec="forms" hidden>
+          <h3>{{Forms}}</h3>
+          <p class="lead">{{“Apply” opens the employer's form in a Chrome window of its own with everything known filled in: the profile, your answers from earlier forms, and a draft from Claude for an open question, marked to be read first. Nothing is sent from there: you finish the form and press Submit yourself, and the card moves to the funnel on its own. LinkedIn, boards that take applications only on their own page and sites that want an account open as the posting in the browser, as before.}}</p>
+          <div class="setrow"><span>{{Fill in the forms for me}}<small>{{off: “Apply” only opens the posting in the browser, as before}}</small></span>
+            <label class="switch"><input type="checkbox" id="pref-fill" aria-label="{{Fill in the forms for me}}"><i></i></label></div>
+          <div class="setrow"><span>{{Send by itself where there is nothing to decide}}<small>{{only “Good fit”, only a form whose every required field has an answer; needs the switch above}}</small></span>
+            <label class="switch"><input type="checkbox" id="pref-auto" aria-label="{{Send by itself where there is nothing to decide}}"><i></i></label></div>
+          <p class="lead">{{Off unless you switch it on. A form goes with nobody reading it first only when Claude calls the posting a fit and every required field has an answer that is a fact. A named field (name, contacts, links, city, pay, notice) is the profile's. A question somebody wrote is answered only the way you answered that very question on a form you sent yourself: a rule's guess goes into no form unread. Nor does a draft from Claude, or a long answer that is not word for word yours; a CAPTCHA, a code sent by e-mail or an account stops it. So does pay under your floor, a company you have applied to before, and any form you have already opened yourself. Whatever does not go waits for you with the questions that were left: “Apply” opens it filled in, and what you send from there is your answer the next time. One form at a time, 15 a day at most; each one sent is in the funnel with the answers that went.}}</p>
+          <h4 class="sub">{{Answers kept from your forms}}</h4>
+          <p class="lead">{{What you typed by hand into a form you sent, and the questions the app answered there that you read and sent as they were. The same question on the next form comes answered: a short fact or a choice as it is, a longer answer as a draft to read. What you wrote to one company about itself goes into no other form; Claude only gets it as a sample of how you write. Name and contacts, pay, dates, consents and passwords are not kept.}}</p>
+          <p class="stat" id="ans-stat"></p>
+          <ul class="crithist" id="ans-list"></ul>
         </section>
 
         <section class="sec" data-sec="search" hidden>
@@ -1115,6 +1135,16 @@ let selFor = null;
 let claudeStatus = { running: [], queued: [], failures: {}, pausedUntil: null };
 let verdictsSince = null;
 let verdictPoll = null;
+
+// "Apply" through a fill window (src/apply-runner.ts): the run for each card, by job key —
+// started in this page session, or still open on the server when the page loaded.
+const fills = new Map();
+let fillPoll = null;
+// What stands on record for a card's form, by job key: the server's open attempts
+// (an unattended run that did not send, a "Was it sent?" not answered yet).
+let attempts = new Map();
+// "Send by itself" (Settings → Forms), as the server last described it.
+let autoState = { on: false, paused: null, queue: [], sentToday: 0, perDay: 0 };
 
 const $ = (id) => document.getElementById(id);
 const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (c) =>
@@ -1564,6 +1594,8 @@ function cardHtml(job) {
 function dockHtml(job) {
   const v = job.verdict;
   const tracked = isTracked(job);
+  const formRun = fills.get(job.key);
+  const formOpen = fillAlive(formRun);
   return (hideOpen && !job.dismissed ? hideMenuHtml(job) : "")
     + (job.dismissed
       ? '<button type="button" class="btn" data-act="restore">' + t("Restore") + "</button>"
@@ -1571,7 +1603,8 @@ function dockHtml(job) {
     + '<button type="button" class="btn tint" data-act="funnel"' + (tracked ? " disabled" : "") + ">" + (tracked ? t("✓ In funnel") : t("Add to funnel")) + "</button>"
     + '<button type="button" class="btn tint" data-act="discuss"' + (v && v.session ? "" : ' disabled title="' + esc(t("the posting has no conversation with Claude yet")) + '"')
     + ">" + t("Discuss") + "</button>"
-    + '<button type="button" class="btn main" data-act="apply"' + (tracked ? " disabled" : "") + ">" + t("Apply") + "</button>";
+    + '<button type="button" class="btn main" data-act="apply"' + (tracked || formOpen ? " disabled" : "") + ">"
+    + (formOpen ? (formRun.state === "sending" ? t("Being sent…") : t("Form is open")) : t("Apply")) + "</button>";
 }
 
 /* ---------------- search: the right column, what is known around the posting ---------------- */
@@ -1643,8 +1676,103 @@ function rulesBox(job) {
     + "</p></section>";
 }
 
+/** A run whose window is opening or open, or one being sent unattended. */
+function fillAlive(run) {
+  return Boolean(run) && (run.state === "starting" || run.state === "open" || run.state === "sending");
+}
+
+/*
+ * The form "Apply" opened for this card (src/apply-runner.ts): what the window
+ * filled, what is left to me there, and how it ended. Nothing here sends the
+ * form; the card goes to the funnel once the window sees the confirmation.
+ *
+ * With "Send by itself" on (Settings → Forms) the same box follows the server's
+ * own try at the form: being sent, sent, or what stopped it and which questions
+ * are left — from the run while this page saw it, from the record after.
+ */
+function fillBox(job) {
+  const run = fills.get(job.key);
+  if (!run) return recordBox(job);
+  const head = '<section class="box"><span class="k">' + t("Form") + "</span>";
+  if (run.state === "sending") {
+    return head + '<span class="name">' + t("Being sent by itself…") + "</span><p>"
+      + t("The form is being filled in the background. It goes only if nothing in it is left to decide; otherwise it waits for you.") + "</p></section>";
+  }
+  if (run.state === "waits") return stoppedBox(run.why, run.left || []);
+  if (run.mode === "auto" && run.state === "applied") {
+    return head + '<span class="name sent">' + t("Sent by itself") + "</span><p>"
+      + t("The application is in the funnel, with the answers that went into the form.") + "</p></section>";
+  }
+  if (run.mode === "auto" && run.state === "unsure") return unsureBox(true);
+  if (run.state === "starting") {
+    return head + '<span class="name">' + t("Opening the form…") + "</span><p>"
+      + t("A Chrome window opens with the known fields filled in. Sending stays yours.") + "</p></section>";
+  }
+  if (run.state === "open") {
+    const counts = [tn(run.filled, "{n} field filled in", "{n} fields filled in")]
+      .concat(run.drafts ? [tn(run.drafts, "{n} draft to read", "{n} drafts to read")] : []);
+    const left = run.left || [];
+    return head + '<span class="name">' + t("Open in its window") + "</span><p>" + esc(counts.join(", ")) + ".</p>"
+      + (run.drafting ? '<p class="small">' + esc(tn(run.drafting, "Claude is drafting {n} answer…", "Claude is drafting {n} answers…")) + "</p>" : "")
+      + (left.length
+        ? '<p class="small">' + t("Left to you:") + "</p><ul>"
+          + left.slice(0, 4).map((q) => "<li><span>" + esc(q.length > 90 ? q.slice(0, 88) + "…" : q) + "</span></li>").join("") + "</ul>"
+          + (left.length > 4 ? '<p class="small">' + t("and {n} more", { n: left.length - 4 }) + "</p>" : "")
+        : "")
+      + '<p class="small">' + t("Press Submit there yourself: the card moves to the funnel on its own.") + "</p></section>";
+  }
+  if (run.state === "applied") {
+    return head + '<span class="name sent">' + t("Form sent") + "</span><p>" + t("The application is in the funnel.")
+      + (run.learned ? " " + esc(tn(run.learned, "{n} answer kept for the next forms.", "{n} answers kept for the next forms.")) : "") + "</p></section>";
+  }
+  if (run.state === "byhand") {
+    const reason = String(run.reason || "");
+    return head + '<span class="name">' + t("Opened in the browser") + "</span>"
+      + (reason ? "<p>" + esc(reason.charAt(0).toUpperCase() + reason.slice(1)) + ".</p>" : "")
+      + '<p class="small">' + t("Apply there, then press “Add to funnel”.") + "</p></section>";
+  }
+  if (run.state === "unsure") return unsureBox(false);
+  return head + '<span class="name">' + t("Closed without sending") + '</span><p class="small">'
+    + t("Nothing was sent. “Apply” opens the form again.") + "</p></section>";
+}
+
+/** "Was it sent?": Submit was pressed — by me in the window, or by an unattended run — and nothing confirmed it. */
+function unsureBox(byItself) {
+  return '<section class="box"><span class="k">' + t("Form") + '</span><span class="name">' + t("Was it sent?") + "</span><p>"
+    + (byItself
+      ? t("It was being sent by itself, and nothing confirmed that it went. A receipt in your mail would settle it.")
+      : t("Submit was pressed, but the window closed before a confirmation showed.")) + "</p>"
+    + '<div class="acts"><button type="button" class="linkbtn" data-fill="sent">' + t("Yes, add to funnel") + "</button>"
+    + '<button type="button" class="linkbtn quiet" data-fill="drop">' + t("No, it was not") + "</button></div></section>";
+}
+
+/** An unattended run did not send this form: why, and the questions that had no answer. */
+function stoppedBox(why, questions) {
+  const reason = String(ATTEMPT_LABEL[why] || t("the form could not be sent unattended"));
+  return '<section class="box"><span class="k">' + t("Form") + '</span><span class="name">' + t("Not sent by itself") + "</span><p>"
+    + esc(reason.charAt(0).toUpperCase() + reason.slice(1)) + ".</p>"
+    + (questions.length
+      ? "<ul>" + questions.slice(0, 4).map((q) => "<li><span>" + esc(q.length > 90 ? q.slice(0, 88) + "…" : q) + "</span></li>").join("") + "</ul>"
+        + (questions.length > 4 ? '<p class="small">' + t("and {n} more", { n: questions.length - 4 }) + "</p>" : "")
+      : "")
+    + '<p class="small">' + t("“Apply” opens the form with everything else filled in.") + "</p></section>";
+}
+
+/** No run of this card's form on this page: what the record says of it, or that it is next in line. */
+function recordBox(job) {
+  if (isTracked(job)) return "";
+  const attempt = attempts.get(job.key);
+  if (attempt && attempt.result === "unsure") return unsureBox(attempt.by === "auto");
+  if (attempt && attempt.by === "auto") return stoppedBox(attempt.result, (attempt.missing || []).map((field) => field.label));
+  if (!attempt && autoState.on && autoState.queue.includes(job.key)) {
+    return '<section class="box"><span class="k">' + t("Form") + '</span><span class="name">' + t("Next in line to be sent") + "</span><p>"
+      + t("It will be filled in the background and sent if nothing in it is left to decide. “Apply” opens it for you instead.") + "</p></section>";
+  }
+  return "";
+}
+
 function sideHtml(job) {
-  return companyBox(job) + copiesBox(job) + rulesBox(job);
+  return fillBox(job) + companyBox(job) + copiesBox(job) + rulesBox(job);
 }
 
 /*
@@ -1654,7 +1782,27 @@ function sideHtml(job) {
  * fresh the boards are and which of them failed, and where the funnel stands.
  */
 function homeSideHtml() {
-  return newBox() + boardsBox() + funnelBox();
+  return newBox() + autoBox() + boardsBox() + funnelBox();
+}
+
+/** "Send by itself", when it is on: what it sent today, what waits for me, what holds it. */
+function autoBox() {
+  if (!autoState.on) return "";
+  const waiting = [...attempts.values()].filter((attempt) => attempt.by === "auto").length;
+  const sending = [...fills.values()].find((run) => run.state === "sending");
+  const paused = autoState.paused;
+  const now = paused && paused.why === "unsure"
+    ? t("Paused: say on its card whether {company}'s form went.", { company: paused.company || "?" })
+    : paused
+      ? t("Today's {n} are sent: the rest go tomorrow.", { n: autoState.perDay })
+      : sending
+        ? t("Now: {company}.", { company: sending.company })
+        : autoState.queue.length
+          ? tn(autoState.queue.length, "{n} card is next in line.", "{n} cards are next in line.")
+          : t("Nothing in line: it takes each new “Good fit” as it comes.");
+  return '<section class="box"><span class="k">' + t("Sending by itself") + '</span><span class="name">'
+    + tn(autoState.sentToday, "{n} sent today", "{n} sent today") + ", " + tn(waiting, "{n} waits for you", "{n} wait for you") + "</span>"
+    + '<p class="small">' + esc(now) + "</p></section>";
 }
 
 /** Postings first seen since my last visit, best first; Claude's skips are not news. */
@@ -1797,8 +1945,10 @@ async function act(name, arg) {
   } else if (name === "funnel") {
     await addToFunnel(job);
   } else if (name === "apply") {
-    // In the click, so no popup blocker stands in the way. I apply on the page; "Add to funnel" records it.
-    window.open(job.applyUrl, "_blank", "noopener");
+    // Where the form can be filled for me, the server opens it in a window of its own (the search says which).
+    if (job.fill) await startFill(job);
+    // Else the posting, in the click, so no popup blocker stands in the way. I apply on the page; "Add to funnel" records it.
+    else window.open(job.applyUrl, "_blank", "noopener");
   } else if (name === "discuss") {
     await discussInClaude(job);
   } else if (name === "ask") {
@@ -1806,6 +1956,123 @@ async function act(name, arg) {
   } else if (name === "rule-wrong") {
     await ruleWrong(job);
   }
+}
+
+/*
+ * "Apply" where the form can be filled for me: the server opens it in a Chrome
+ * window with what is known filled in (POST /api/apply) and this page follows
+ * the run. Whatever the window cannot take, the server opens as the posting in
+ * the browser, and the run says why. Nothing is sent by either.
+ */
+async function startFill(job) {
+  if (fillAlive(fills.get(job.key))) {
+    toast(t("{company}: the form is already open in its window", { company: job.company }));
+    return;
+  }
+  try {
+    const { response, payload } = await postJson("/api/apply", { key: job.key });
+    if (!response.ok || !payload.run) throw new Error(payload.error || response.statusText);
+    noteFill(payload.run);
+  } catch (error) {
+    // The way it always worked: the posting itself.
+    window.open(job.applyUrl, "_blank", "noopener");
+    toast(t("The form window did not start ({error}): opened the posting instead", { error: error.message }), true);
+  }
+}
+
+/** A run as the server last described it: kept, said once when its state turns, and followed while its window is open. */
+function noteFill(run) {
+  const before = fills.get(run.key);
+  fills.set(run.key, run);
+  const turned = !before || before.id !== run.id || before.state !== run.state;
+  if (turned) {
+    const company = run.company;
+    if (run.state === "starting") toast(t("Opening {company}'s form in a Chrome window…", { company }));
+    else if (run.state === "byhand") toast(t("{company}: opened in the browser, {reason}", { company, reason: run.reason || "" }));
+    else if (run.state === "unsure") {
+      toast(run.mode === "auto"
+        ? t("{company}: sent by itself, but the page did not confirm it. Was it sent?", { company })
+        : t("{company}: Submit was pressed, but no confirmation was seen. Was it sent?", { company }), true);
+      if (run.mode === "auto") load();
+    } else if (run.state === "applied") {
+      // The page confirmed it and the application is written down: the card is done, as after "Add to funnel".
+      trackedUrls.add(run.key);
+      decided.set(run.key, "funnel");
+      toast(run.mode === "auto"
+        ? t("{company}: sent by itself, the application is in the funnel", { company })
+        : t("{company}: sent, the application is in the funnel", { company }));
+      if (currentKey === run.key) advance();
+      load();
+    } else if (run.state === "waits") {
+      // Said on the card and in "Needs you", not in a toast: it is nothing to drop everything for.
+      load();
+    }
+  }
+  renderSearch();
+  watchFills();
+}
+
+function watchFills() {
+  if (!fillPoll && [...fills.values()].some(fillAlive)) fillPoll = setTimeout(pollFills, 1000);
+}
+
+/** Asks after every run whose window is open: once a second while there is one. */
+async function pollFills() {
+  clearTimeout(fillPoll);
+  fillPoll = null;
+  for (const run of [...fills.values()].filter(fillAlive)) {
+    try {
+      const response = await fetch("/api/apply/" + run.id);
+      if (response.status === 404) {
+        // The server was restarted, and the window went with it.
+        if ((fills.get(run.key) || {}).id === run.id) fills.delete(run.key);
+        renderSearch();
+        continue;
+      }
+      const payload = await response.json();
+      if (payload.run) noteFill(payload.run);
+    } catch {
+      // The server is away for a moment: the next round asks again.
+    }
+  }
+  watchFills();
+}
+
+/**
+ * The forms open in their windows, and the one being sent unattended, as the
+ * server has them now: those from before this page was loaded, and the ones it
+ * started by itself since. A run this page knows in the same state is left to
+ * its own once-a-second poll.
+ */
+function takeRuns(runs) {
+  for (const run of runs || []) {
+    const known = fills.get(run.key);
+    if (known && known.id === run.id) continue;
+    // Loaded into a page that never saw it start: followed, with nothing said about its opening.
+    if (run.mode === "auto") noteFill(run);
+    else fills.set(run.key, run);
+  }
+  watchFills();
+}
+
+/** "Was it sent?" answered on the card: yes puts it in the funnel; no takes the question away, and the card stays mine. */
+async function answerFill(answer) {
+  const job = currentJob();
+  if (!job) return;
+  fills.delete(job.key);
+  attempts.delete(job.key);
+  if (answer === "sent") {
+    await addToFunnel(job);
+    return;
+  }
+  renderSearch();
+  try {
+    // On record as a form I left: the question is not asked again, and nothing sends the card by itself.
+    await postJson("/api/attempts", { url: job.applyUrl, company: job.company, title: job.title, result: "left", by: "me" });
+  } catch {
+    // The question comes back with the next load, to be answered again.
+  }
+  load();
 }
 
 /*
@@ -2063,6 +2330,7 @@ const ATTEMPT_LABEL = {
   "missing-answers": t("a question has no answer"), "submit-failed": t("sending failed"),
   "no-form": t("form not found"), "no-submit-button": t("no submit button"), "not-remote": t("not a remote role"),
   "board-form": t("through the board only"), "closed": t("posting closed"), "dry-run": t("no fields to fill"),
+  "unsure": t("no confirmation after Submit"), "fill-failed": t("a field did not take its answer"), "crashed": t("the run broke off before Submit"),
 };
 
 function renderAttempts(attempts) {
@@ -2252,6 +2520,12 @@ function renderDrawer() {
     steps.push([t("Silence"), "", t("no reply for {n} days", { n: a.daysSinceApplied })]);
   }
   const notes = String(a.notes || "").trim();
+  let went = [];
+  try {
+    went = JSON.parse(a.sent_answers || "[]");
+  } catch {
+    // a row that does not read has no list
+  }
   const others = applications.filter((row) => row.id !== a.id && sameCompany(row.company, a.company));
   const inFeed = (lastSearchPayload.jobs || []).filter((job) => !job.dismissed && sameCompany(job.company, a.company));
   const html = '<div class="dhead"><div><h2>' + esc(a.company) + "</h2><p>" + esc(a.title) + "</p>" + (sub ? "<small>" + esc(sub) + "</small>" : "")
@@ -2261,7 +2535,14 @@ function renderDrawer() {
     + "<span>" + (a.daysSinceApplied === 0 ? t("sent today") : t("{n} days passed", { n: a.daysSinceApplied })) + "</span></div>"
     + '<ol class="timeline">' + steps.map(([what, when, note]) => "<li><i></i><span>" + esc(what)
       + (when || note ? "<small>" + esc([when, note].filter(Boolean).join(" · ")) + "</small>" : "") + "</span></li>").join("") + "</ol>"
-    + (notes ? '<section><span class="k">' + t("What went with the application") + "</span><p>" + esc(notes) + "</p></section>" : "")
+    + (notes || went.length
+      ? '<section><span class="k">' + t("What went with the application") + "</span>" + (notes ? "<p>" + esc(notes) + "</p>" : "")
+        + (went.length
+          ? '<p class="small">' + t("Sent by itself, nobody read the form first. These answers went:") + "</p><ul>"
+            + went.map((answer) => "<li><span>" + esc(answer.label) + "</span><small>" + esc(answer.value) + "</small></li>").join("") + "</ul>"
+          : "")
+        + "</section>"
+      : "")
     + '<section><span class="k">' + t("With this company") + "</span><p>"
     + (others.length
       ? esc(tn(others.length, "{n} more application: {list}.", "{n} more applications: {list}.",
@@ -2870,6 +3151,45 @@ function fillMemory(state) {
     + "</span></li>").join("");
 }
 
+/* ---- Settings → Forms: the answers kept from the forms I sent (src/form-answers.ts) ---- */
+async function loadAnswers() {
+  try {
+    const response = await fetch("/api/answers");
+    const state = await response.json();
+    if (!response.ok) throw new Error(state.error || response.statusText);
+    fillAnswers(state.answers || []);
+  } catch (error) {
+    $("ans-stat").textContent = t("The answers did not load: {error}", { error: error.message });
+  }
+}
+
+function fillAnswers(list) {
+  const how = { sure: t("filled in as it is"), draft: t("filled in as a draft to read"), material: t("only a sample for Claude") };
+  const clip = (text, max) => {
+    const line = String(text || "").replace(/\s+/g, " ").trim();
+    return line.length > max ? line.slice(0, max - 1) + "…" : line;
+  };
+  $("ans-stat").textContent = list.length
+    ? tn(list.length, "{n} answer kept", "{n} answers kept") + "."
+    : t("Nothing kept yet: the first form you send through the window starts the list.");
+  $("ans-list").innerHTML = list.map((a) => "<li><b>" + esc(clip(a.question, 140)) + '</b><span class="now">'
+    + esc([how[a.reuse] || a.reuse, a.company ? t("asked by {company}", { company: a.company }) : "", shortDate(a.learned_at),
+      a.used ? tn(a.used, "used {n} time", "used {n} times") : ""].filter(Boolean).join(" · ")) + "</span>"
+    + "<span>" + esc(clip(a.answer, 220)) + "</span>"
+    + '<button type="button" class="linkbtn" data-answer="' + Number(a.id) + '">' + t("remove") + "</button></li>").join("");
+}
+
+async function removeAnswer(id) {
+  try {
+    const { response, payload } = await postJson("/api/answers", { id }, "DELETE");
+    if (!response.ok) throw new Error(payload.error || response.statusText);
+    toast(t("Answer removed"));
+    await loadAnswers();
+  } catch (error) {
+    toast(t("Did not work: {error}", { error: error.message }), true);
+  }
+}
+
 /* ---- Settings → Search, read only ---- */
 async function loadSearchSetup() {
   try {
@@ -2959,6 +3279,8 @@ function fillPreferences(p) {
   $("pref-cities").value = (p.officeCities || []).join(", ");
   setSelect($("pref-polish"), p.polish || "B1");
   setSelect($("pref-memory"), String(p.memoryDays || 0));
+  $("pref-fill").checked = p.fillForms !== false;
+  $("pref-auto").checked = p.autoSend === true;
   const d = p.derived;
   const n = (x) => Math.round(x).toLocaleString(LOCALE);
   const h = (x) => (Math.round(x * 10) / 10).toLocaleString(LOCALE);
@@ -2978,6 +3300,8 @@ function preferencesInput() {
     officeCities: $("pref-cities").value,
     polish: $("pref-polish").value || "B1",
     memoryDays: Number($("pref-memory").value || 0),
+    fillForms: $("pref-fill").checked,
+    autoSend: $("pref-auto").checked,
     // Only once the list is drawn: an empty list would read as "every rule on".
     ...(rulesLoaded && ruleBoxes().length > 0
       ? { rulesOff: ruleBoxes().filter((box) => !box.checked).map((box) => box.dataset.rule) }
@@ -3109,7 +3433,7 @@ function appField(name) {
 
 /* One section of Settings at a time, picked on the left; "Save" saves all of them. */
 function showSettingsSection(name) {
-  const known = ["prefs", "claude", "rules", "memory", "search", "app"];
+  const known = ["prefs", "claude", "rules", "memory", "forms", "search", "app"];
   settingsSec = known.includes(name) && (name !== "app" || appLoaded) ? name : "claude";
   document.querySelectorAll("#secs .sec").forEach((sec) => { sec.hidden = sec.dataset.sec !== settingsSec; });
   document.querySelectorAll("#setnav [data-sec]").forEach((button) => {
@@ -3136,7 +3460,7 @@ async function openSettings(section) {
   } catch (error) {
     toast(t("Settings did not load: {error}", { error: error.message }), true);
   }
-  await Promise.all([loadRules(), loadMemory(), loadSearchSetup()]);
+  await Promise.all([loadRules(), loadMemory(), loadSearchSetup(), loadAnswers()]);
   if (appBridge) {
     try {
       const { settings, toastsOff } = await appBridge.get();
@@ -3200,6 +3524,8 @@ async function saveSettings() {
     loadMemory();
     loadSearchSetup();
     runSearch(false, true);
+    // "Send by itself" may have just been switched: where it stands now, and which cards are next.
+    load();
   } catch (error) {
     $("settingssaved").textContent = "";
     toast(t("Not saved: {error}", { error: error.message }), true);
@@ -3284,6 +3610,10 @@ function bindChrome() {
   $("rules-freed").addEventListener("click", (event) => {
     const target = event.target;
     if (target && target.dataset && target.dataset.unrule) unfreeRule(target.dataset.unrule);
+  });
+  $("ans-list").addEventListener("click", (event) => {
+    const target = event.target;
+    if (target && target.dataset && target.dataset.answer) removeAnswer(Number(target.dataset.answer));
   });
   $("cl-history").addEventListener("click", (event) => {
     const target = event.target;
@@ -3376,6 +3706,8 @@ function bindChrome() {
     if (job) return goToJob(job);
     const company = target.closest("[data-company]");
     if (company) return openJump("@" + company.dataset.company);
+    const fill = target.closest("[data-fill]");
+    if (fill) return answerFill(fill.dataset.fill);
     const view = target.closest("[data-view-go]");
     if (view) showView(view.dataset.viewGo);
   });
@@ -3530,18 +3862,23 @@ function onKey(event) {
 
 async function load() {
   try {
-    const [s, list] = await Promise.all([
+    const [s, list, tries, forms] = await Promise.all([
       fetch("/api/stats").then((r) => r.json()),
       fetch("/api/applications").then((r) => r.json()),
+      fetch("/api/attempts").then((r) => r.json()),
+      fetch("/api/apply").then((r) => r.json()),
     ]);
     applications = list.applications || [];
     trackedUrls = new Set(applications.map((a) => a.url_key).filter(Boolean));
+    attempts = new Map((tries.attempts || []).map((attempt) => [attempt.job_key, attempt]));
+    if (forms.auto) autoState = forms.auto;
     renderStats(s);
     renderRows();
+    // A form I had open in a window myself is not news to me; "Was it sent?" still is.
+    renderAttempts((tries.attempts || []).filter((attempt) => attempt.by !== "me" || attempt.result === "unsure"));
+    takeRuns(forms.runs);
     // With no posting on the card, the right column shows the funnel: redraw it with these numbers.
     if (searchLoaded) renderSearch();
-    const { attempts } = await fetch("/api/attempts").then((r) => r.json());
-    renderAttempts(attempts || []);
   } catch (error) {
     toast(t("Did not load: {error}", { error: error.message }), true);
   }

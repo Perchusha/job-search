@@ -18,6 +18,8 @@ import { fileURLToPath } from "node:url";
 import {
   DEFAULT_STALE_DAYS,
   STATUSES,
+  attemptedKeys,
+  countAutoSent,
   dismissJob,
   findPostings,
   getStats,
@@ -26,6 +28,7 @@ import {
   listApplications,
   listDismissed,
   listDismissedKeys,
+  closeCutOffRuns,
   listOpenAttempts,
   recordAttempt,
   lastFetch,
@@ -41,7 +44,9 @@ import {
   listRuleOverrides,
   saveRuleOverride,
   deleteForget,
+  deleteFormAnswer,
   listForget,
+  listFormAnswers,
   listPostingQueries,
   loadPostings,
   postingCounts,
@@ -51,6 +56,10 @@ import {
   postingSources,
   type Status,
 } from "./db.ts";
+import { autoRuns, fillBusy, fillable, getFill, openFills, startAuto, startFill } from "./apply-runner.ts";
+import { payVsFloor } from "./boards-pl.ts";
+import { knownAnswers, learnAnswers, type FormControl, type TypedAnswer } from "./form-answers.ts";
+import { draftAnswers, readQuestions } from "./form-drafts.ts";
 import { catalog, language, reasonWords, t } from "./i18n.ts";
 import { jobKey } from "./jobkey.ts";
 import { inDateWindow, presentJob, searchStored } from "./pipeline.ts";
@@ -673,6 +682,8 @@ const server = createServer(async (request, response) => {
         return;
       }
       queueVerdicts();
+      // "Send by itself" switched on or off: the queue is right at once, not at the next minute.
+      autoTick();
       sendJson(response, 200, { preferences: preferencesState(), criteria: criteriaState() });
       return;
     }
@@ -804,7 +815,7 @@ const server = createServer(async (request, response) => {
       return;
     }
 
-    // apply.mjs reports every outcome short of "applied".
+    // apply.mjs reports every outcome short of "applied"; the page, a "No" to "Was it sent?".
     if (request.method === "POST" && path === "/api/attempts") {
       const body = JSON.parse((await readBody(request)) || "{}") as Record<string, unknown>;
       const text = (value: unknown): string | null =>
@@ -823,15 +834,138 @@ const server = createServer(async (request, response) => {
         result,
         detail: text(body["detail"]),
         screenshot: text(body["screenshot"]),
+        by: body["by"] === "me" || body["by"] === "auto" ? body["by"] : null,
       });
       sendJson(response, 201, { ok: true });
       return;
     }
 
-    // Open attempts: the "needs you" list on the Search tab.
+    // Open attempts: the "needs you" list on the Search tab, and what a card says of its form.
     if (request.method === "GET" && path === "/api/attempts") {
-      sendJson(response, 200, { attempts: listOpenAttempts() });
+      sendJson(response, 200, { attempts: listOpenAttempts().map((attempt) => ({ ...attempt, missing: missingOf(attempt.missing) })) });
       return;
+    }
+
+    /*
+     * "Apply" on a card: the employer's form in a Chrome window, filled with
+     * what is known and left for me to send (src/apply-runner.ts). Only from
+     * this machine: the window opens here. The page asks for this only where
+     * the search said `fill`; anything the window cannot take ends as the
+     * posting opened in the default browser, and the run says why.
+     */
+    if (request.method === "POST" && path === "/api/apply") {
+      if (!fromThisComputer(request)) {
+        sendJson(response, 403, { error: "a form opens only on this computer" });
+        return;
+      }
+      const body = JSON.parse((await readBody(request)) || "{}") as Record<string, unknown>;
+      const key = typeof body["key"] === "string" ? body["key"] : "";
+      // The card as the feed shows it, else any stored copy: a card stays on a page longer than in the feed.
+      const stored = storedFeed(SEARCH_DEFAULTS.sources).jobs.find((candidate) => jobKey(candidate.url) === key) ?? findPostings(key)[0];
+      if (!stored) {
+        sendJson(response, 404, { error: "no such job in the stored postings" });
+        return;
+      }
+      sendJson(response, 202, { run: startFill(key, withTextPay(stored, key, verdictViews()), `http://127.0.0.1:${PORT}`) });
+      return;
+    }
+
+    // The forms open in their windows right now, and the one being sent unattended: a page loaded
+    // meanwhile follows them again. `auto`: where "send by itself" stands.
+    if (request.method === "GET" && path === "/api/apply") {
+      sendJson(response, 200, { runs: openFills(), auto: autoStatus() });
+      return;
+    }
+
+    const fillMatch = path.match(/^\/api\/apply\/([0-9a-f-]{36})$/);
+    if (request.method === "GET" && fillMatch) {
+      const run = getFill(fillMatch[1] as string);
+      if (!run) {
+        sendJson(response, 404, { error: "no such run" });
+        return;
+      }
+      sendJson(response, 200, { run });
+      return;
+    }
+
+    /*
+     * Asked by scripts/apply.mjs --hold while a form is open. `known`: the
+     * answers I gave to these questions on earlier forms. `drafts`: Claude's
+     * drafts for the open questions still empty (~10–30 s). `typed`: what I
+     * wrote by hand on the form I just sent, kept for the next one
+     * (src/form-answers.ts decides what is kept and how it comes back).
+     */
+    if (request.method === "POST" && (path === "/api/answers/known" || path === "/api/answers/typed" || path === "/api/apply/drafts")) {
+      if (!fromThisComputer(request)) {
+        sendJson(response, 403, { error: "forms are filled only on this computer" });
+        return;
+      }
+      const body = JSON.parse((await readBody(request)) || "{}") as Record<string, unknown>;
+      const company = typeof body["company"] === "string" ? body["company"].trim().slice(0, 200) : "";
+      const key = typeof body["key"] === "string" ? body["key"].slice(0, 500) : "";
+      const controls = (value: unknown): FormControl[] | null => {
+        if (!Array.isArray(value) || value.length > 200) return null;
+        const out: FormControl[] = [];
+        for (const item of value as Array<Record<string, unknown> | null>) {
+          if (typeof item?.["label"] !== "string" || item["label"].length > 400) return null;
+          const options = Array.isArray(item["options"]) ? (item["options"] as unknown[]).filter((o): o is string => typeof o === "string").slice(0, 400) : [];
+          out.push({
+            label: item["label"],
+            question: typeof item["question"] === "string" ? item["question"].slice(0, 1200) : undefined,
+            type: typeof item["type"] === "string" ? item["type"].slice(0, 40) : undefined,
+            options,
+            ...(typeof item["answer"] === "string" ? { answer: item["answer"].slice(0, 5000) } : {}),
+          } as FormControl);
+        }
+        return out;
+      };
+      if (path === "/api/answers/known") {
+        const asked = controls(body["controls"]);
+        if (!asked) {
+          sendJson(response, 400, { error: "controls must be a list of {label, type, options}" });
+          return;
+        }
+        sendJson(response, 200, { answers: knownAnswers(asked, company) });
+        return;
+      }
+      if (path === "/api/answers/typed") {
+        const typed = controls(body["typed"]);
+        if (!typed || !typed.every((one) => typeof (one as TypedAnswer).answer === "string")) {
+          sendJson(response, 400, { error: "typed must be a list of {label, answer, type, options}" });
+          return;
+        }
+        sendJson(response, 200, learnAnswers(typed as TypedAnswer[], { company: company || null, jobKey: key || null }));
+        return;
+      }
+      const questions = readQuestions(body["questions"]);
+      if (!questions) {
+        sendJson(response, 400, { error: "questions must be a list of {label, question, options}" });
+        return;
+      }
+      const shown = storedFeed(SEARCH_DEFAULTS.sources).jobs.find((candidate) => jobKey(candidate.url) === key);
+      const copies = [...(shown ? [shown] : []), ...(key ? findPostings(key) : [])];
+      const title = typeof body["title"] === "string" ? body["title"].trim().slice(0, 300) : "";
+      try {
+        const answers = await draftAnswers(key || `${company}/${title}`, { company: company || copies[0]?.company || "?", title: title || copies[0]?.title || "?" }, copies, questions);
+        sendJson(response, 200, { answers });
+      } catch (error) {
+        sendJson(response, 502, { error: error instanceof Error ? error.message : String(error) });
+      }
+      return;
+    }
+
+    // Settings → Forms: the answers kept from my forms, and one taken out again.
+    if (path === "/api/answers") {
+      if (request.method === "GET") {
+        sendJson(response, 200, { answers: listFormAnswers() });
+        return;
+      }
+      if (request.method === "DELETE") {
+        const body = JSON.parse((await readBody(request)) || "{}") as Record<string, unknown>;
+        const removed = deleteFormAnswer(Number(body["id"]));
+        sendJson(response, removed ? 200 : 404, removed ? { ok: true } : { error: "no such answer" });
+        return;
+      }
     }
 
     // The Search tab was opened: what is there now is no longer "new".
@@ -906,6 +1040,8 @@ const server = createServer(async (request, response) => {
         queueVerdicts();
       } else await ensureStored(sources);
       const view = feedView(sources, hoursOld, includeDismissed);
+      // A window opens on this machine, so a phone on the Wi-Fi keeps the plain link.
+      const fillHere = preferences().fillForms && process.env["JOBHUNT_FILL"] !== "0" && fromThisComputer(request);
       // Before the read, as in /api/verdicts: the page polls from here on.
       const verdictsAt = new Date().toISOString();
       const verdicts = verdictViews();
@@ -925,6 +1061,8 @@ const server = createServer(async (request, response) => {
           screen: { bucket, reason, flags },
           // Claude's verdict (src/verdict.ts), null until there is one.
           verdict: verdicts.get(job.key) ?? null,
+          // "Apply" opens the form in a fill window (src/apply-runner.ts); without it, the posting.
+          fill: fillHere && fillable(job.url),
         })),
         claude: { ...verdictStatus(), now: verdictsAt },
         dismissedCount: view.dismissedCount,
@@ -995,6 +1133,8 @@ const server = createServer(async (request, response) => {
         // reply rates can later be compared per variant.
         notes: text(body["notes"]),
         postedAt: text(body["postedAt"]),
+        // apply.mjs --auto: what went into a form nobody read before it was sent.
+        answers: sentAnswers(body["answers"]),
       });
       // Applied to: a verdict still waiting in the queue is not needed any more.
       dropQueued(jobKey(url_));
@@ -1148,7 +1288,140 @@ server.listen(PORT, HOST, () => {
   // Also on a timer of its own: the queue's daily cap and a usage limit end
   // between refreshes, and a scheduled `npm run refresh` fills the store too.
   setInterval(queueVerdicts, 2 * 60_000);
+  // "Send by itself" (Settings → Forms, off by default): one form at a time. First, the runs a
+  // restart cut off: nobody knows whether their forms went, so I am asked, and nothing else is sent
+  // until I have answered.
+  try {
+    const cutOff = closeCutOffRuns();
+    if (cutOff > 0) console.log(`Send by itself: ${cutOff} form(s) were being sent when the app stopped; their cards ask whether they went.`);
+  } catch (error) {
+    console.error(`Send by itself: ${error instanceof Error ? error.message : error}`);
+  }
+  setInterval(autoTick, AUTO_TICK_MS);
 });
+
+/* ------------------------------------------------------------------ */
+/* "Send by itself"                                                    */
+/* ------------------------------------------------------------------ */
+
+/*
+ * With Settings → Forms → "Send by itself" on, the dashboard sends an
+ * application with nobody at the form — where there is nothing to decide, and
+ * nowhere else. Asked for on 2026-12-08 ("let it send what fits, and leave me
+ * what it cannot"), and narrower than that on purpose: a form that goes
+ * out unread can carry a letter greeting another company or a wrong answer to
+ * a screening question, and the number of forms sent is not what is missing.
+ * So:
+ *
+ *   - the card: Claude says "apply" under the current criteria and I have not
+ *     called that wrong; the posting is on the Search tab (not hidden, not
+ *     applied to, no rule against it); its form is one the script can reach
+ *     (apply-runner.ts fillable); its pay is not under my floor; I have not
+ *     applied to that company before (a second role there is a decision); and
+ *     nothing has tried its form yet — not this, not a skill, not me in a
+ *     window. What did not go once, and what I opened and left, is mine;
+ *   - the form: scripts/apply.mjs --auto decides, and its header says how.
+ *     Every required field answered from the profile or by my own earlier
+ *     answer to that very question; no draft, no letter, no CAPTCHA, no code,
+ *     no account;
+ *   - the pace: one form at a time, a pause between two, AUTO_PER_DAY a day at
+ *     most, and none at all while a form's fate is unknown ("unsure": Submit
+ *     was pressed and the page confirmed nothing) — I answer that first.
+ *
+ * Whatever it does is on record: an application in the funnel with by=auto in
+ * its notes and the answers that went, or an attempt with what stopped it.
+ */
+const AUTO_TICK_MS = Number(process.env["JOBHUNT_AUTO_TICK_MS"] ?? 60_000);
+const AUTO_PAUSE_MS = Number(process.env["JOBHUNT_AUTO_PAUSE_MS"] ?? 45_000);
+/** Settings → Forms says this number in words ("15 a day at most"), in both languages: change them together. */
+const AUTO_PER_DAY = 15;
+/** The cards next in line, best first, as of the last look: the page says so on them. */
+let autoQueue: string[] = [];
+
+function autoOn(): boolean {
+  const mine = preferences();
+  return mine.autoSend && mine.fillForms && process.env["JOBHUNT_FILL"] !== "0";
+}
+
+function autoSentToday(): number {
+  const midnight = new Date();
+  midnight.setHours(0, 0, 0, 0);
+  return countAutoSent(midnight.toISOString());
+}
+
+/** Why nothing is being sent right now though it is switched on; null when it is at work. */
+function autoPaused(): { why: "unsure" | "limit"; company: string | null } | null {
+  const unsure = listOpenAttempts().find((attempt) => attempt.by === "auto" && attempt.result === "unsure");
+  if (unsure) return { why: "unsure", company: unsure.company };
+  return autoSentToday() >= AUTO_PER_DAY ? { why: "limit", company: null } : null;
+}
+
+function autoCandidates() {
+  const views = verdictViews();
+  const tried = attemptedKeys();
+  const companies = listApplications().map((app) => companyKey(app.company));
+  return shownJobs()
+    .filter(({ job, bucket }) => {
+      const view = views.get(job.key);
+      if (!view || view.verdict !== "apply" || view.stale) return false;
+      if (view.feedback && view.feedback.expected !== "apply") return false;
+      if (bucket === "needs-you" || !fillable(job.url)) return false;
+      if ([job.key, ...(job.aliasKeys ?? [])].some((key) => tried.has(key))) return false;
+      if (payVsFloor(job) === "below") return false;
+      const company = companyKey(job.company);
+      return !companies.some((applied) => sameCompany(company, applied));
+    })
+    .sort((a, b) => (views.get(b.job.key)?.score ?? 0) - (views.get(a.job.key)?.score ?? 0));
+}
+
+function autoTick(): void {
+  try {
+    if (!autoOn()) {
+      autoQueue = [];
+      return;
+    }
+    const candidates = autoCandidates();
+    autoQueue = candidates.map(({ job }) => job.key);
+    const { busy, lastEndedAt } = autoRuns();
+    if (busy || Date.now() - lastEndedAt < AUTO_PAUSE_MS || autoPaused()) return;
+    const next = candidates.find(({ job }) => !fillBusy(job.key));
+    if (next) startAuto(next.job.key, next.job, `http://127.0.0.1:${PORT}`);
+  } catch (error) {
+    console.error(`Send by itself failed: ${error instanceof Error ? error.message : error}`);
+  }
+}
+
+/** For the page: whether it is on, what holds it, which cards are next. */
+function autoStatus() {
+  const on = autoOn();
+  return {
+    on,
+    paused: on ? autoPaused() : null,
+    queue: on ? autoQueue : [],
+    sentToday: on ? autoSentToday() : 0,
+    perDay: AUTO_PER_DAY,
+  };
+}
+
+/** An attempt's questions without an answer, from its stored JSON. */
+function missingOf(stored: string | null): Array<{ label: string; type?: string; options?: string[] }> {
+  try {
+    const list = JSON.parse(stored ?? "[]") as unknown;
+    return Array.isArray(list) ? list.filter((field): field is { label: string } => typeof (field as { label?: unknown })?.label === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+/** The answers apply.mjs --auto says went into a form: a list of {label, value}, cut to what a form can hold. */
+function sentAnswers(value: unknown): Array<{ label: string; value: string }> | null {
+  if (!Array.isArray(value)) return null;
+  const answers = (value as Array<Record<string, unknown> | null>)
+    .filter((answer) => typeof answer?.["label"] === "string" && typeof answer["value"] === "string")
+    .slice(0, 120)
+    .map((answer) => ({ label: (answer?.["label"] as string).slice(0, 400), value: (answer?.["value"] as string).slice(0, 5000) }));
+  return answers.length > 0 ? answers : null;
+}
 
 /*
  * Claude's verdicts for the cards the Search tab shows by default (default

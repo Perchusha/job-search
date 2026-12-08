@@ -81,7 +81,7 @@ npm run sanity     # 20/20 checks passed.
 npm run dashboard  # http://localhost:4321
 npm run refresh    # fetch every board that is due into the postings table (add -- --force for the fast boards now)
 npm run mcp        # stdio MCP server (your AI client normally starts this for you)
-npm test           # typecheck + scorer checks + MCP + dashboard UI
+npm test           # typecheck + scorer checks + MCP + the form window + dashboard UI
 ```
 
 `npm run mcp` speaks the MCP protocol on stdin/stdout, so running it by hand just looks
@@ -103,6 +103,9 @@ There is no build step; `tsx` runs the TypeScript directly.
 | `JOBHUNT_CLAUDE_EFFORT`        | `low`                | Effort for the verdicts (`low`…`max`); the user settings' `xhigh` is for coding sessions |
 | `JOBHUNT_CLAUDE_DAILY`         | `80`                 | Most verdicts the background queue makes in a day; manual ones are not counted |
 | `JOBHUNT_CLAUDE`               | `claude` on PATH     | Path to the Claude Code executable (a `.mjs` runs under Node — the tests' stand-in) |
+| `JOBHUNT_FILL`                 | on                   | `0`: "Apply" never opens a form window, whatever Settings → Forms says; it opens the posting |
+| `JOBHUNT_AUTO_TICK_MS`, `JOBHUNT_AUTO_PAUSE_MS` | `60000`, `45000` | "Send by itself" (off unless switched on in Settings → Forms): how often it looks for the next card, and the pause between two forms |
+| `JOBHUNT_FILL_SCRIPT`, `JOBHUNT_OPENER`, `JOBHUNT_PROFILE`, `JOBHUNT_SHOTS` | — | The tests' stand-ins: for `scripts/apply.mjs --hold` / `--auto`, for the default browser, for profile.json, and for the screenshots folder |
 
 The Claude settings saved from the page live in the database (`meta.claude_settings`), so they
 survive restarts and win over the variables; **Settings → Claude** also shows today's
@@ -450,7 +453,7 @@ is what feeds the response-rate and days-to-response stats. `dropped` is the exc
 | `GET /api/dismissed`                 | Everything currently hidden |
 | `GET /api/stats`                     | Funnel counts + rates                                       |
 | `GET /api/applications`              | All rows, `ghosted` applied                                 |
-| `POST /api/applications`             | `{ url, title, company, source?, location?, salary?, status? }` → adds as `applied` |
+| `POST /api/applications`             | `{ url, title, company, source?, location?, salary?, status?, answers? }` → adds as `applied`. `answers`: `[{ label, value }]`, what an unattended run put into the form, kept as `sent_answers` |
 | `POST /api/applications/:id/status`  | `{ status, responseAt? }`                                   |
 | `POST /api/verdict`                  | `{ key }` → queue Claude's verdict on a stored job (202)    |
 | `GET /api/verdicts`                  | `?since=<iso>` optional — verdicts made after it, and what the queue is doing |
@@ -466,6 +469,10 @@ is what feeds the response-rate and days-to-response stats. `dropped` is the exc
 | `POST` / `DELETE /api/rules/override` | `{ key, reason }` → "rule was wrong" on a card; `{ key }` → give it back to the rules |
 | `GET /api/search-setup`              | Settings → Search: the queries with their yield, the boards, the way from stored to shown |
 | `GET /api/memory`                    | Settings → Companies & memory: blocked companies, hides that hide copies, the forgotten, the company boards |
+| `POST /api/apply`                    | `{ key }` → "Apply": the form in a Chrome window, filled and handed over; `{ run }` says how it goes. This computer only |
+| `GET /api/apply`, `/api/apply/<id>`  | The forms open in their windows now and the one being sent unattended (`runs`), with where "send by itself" stands (`auto`: `on`, `paused`, `queue`, `sentToday`, `perDay`) / one run: `mode` (`window`, `auto`), `state` (`starting`, `open`, `applied`, `byhand`, `left`, `unsure`; unattended: `sending`, `waits`), `filled`, `left[]`, `drafts`, `drafting`, `learned`, `reason`, `why` |
+| `POST /api/answers/known`, `/typed`, `POST /api/apply/drafts` | Asked by the form window: my earlier answers to these questions / what I typed on the form I just sent / Claude's drafts for the open ones. This computer only |
+| `GET` / `DELETE /api/answers`        | Settings → Forms: the answers kept from my forms / `{ id }` → one taken out |
 | `POST` / `DELETE /api/memory/forget` | `{ kind: "company" \| "hide", key, label? }` → "restore" / "forget"; DELETE takes it back |
 
 `POST /api/applications` is idempotent on the job's key (below): re-adding returns `200` with
@@ -614,7 +621,8 @@ four actions floating over its foot, and on the right what is known around the p
    **Discuss** tinted, **Apply** solid: **Hide** opens the reasons over it — Claude's own first for a skip —, one
    click hides; **Add to funnel** records an application (`applied`, there is no bookmark
    stage); **Discuss** opens the verdict's session in Claude Desktop; **Apply** opens the
-   posting in the browser, where I apply myself, and the card stays (see *"Apply"* below). Keys, on purpose few (2026-10-27): `Enter` is **Apply**, `↑` `↓`
+   employer's form in a Chrome window with what is known filled in, where I finish it and send it myself — or, where there is no such form, the
+   posting in the browser (see *"Apply"* below). Keys, on purpose few (2026-10-27): `Enter` is **Apply**, `↑` `↓`
    walk the queue without deciding, `Esc` closes what is open — nothing else, and no key
    is drawn on the page. Enter on a focused button or link is that button's. "Later" is
    gone: `↓` does the same without marking anything.
@@ -908,11 +916,14 @@ No single status answers that, which is why it is its own pill.
 ## Tests
 
 ```bash
-npm test          # everything: typecheck, scorer checks, MCP, dashboard UI
+npm test          # everything: typecheck, scorer checks, MCP, the form window, dashboard UI
 npm run sanity    # eligibility + stack-fit scoring (fast, offline)
 npm run test:i18n # the Russian catalog against the code (fast, offline)
 npm run test:mcp  # drives the real MCP server over stdio
 npm run test:ui   # runs the real dashboard page JS against a real server
+npm run test:answers  # what is kept from a form, how it comes back, what never is (fast, offline)
+npm run test:hold     # "Apply" end to end: a real form in headless Chrome, filled and handed over
+npm run test:auto     # "Send by itself" at the form: what goes with nobody reading it, and what waits
 npm run eval:verdicts  # Claude's verdicts against the known answers (real claude -p runs; see above)
 ```
 
@@ -920,6 +931,23 @@ npm run eval:verdicts  # Claude's verdicts against the known answers (real claud
 temp directory — they never touch your real one. Both hit live job boards, so they need
 network and take a few seconds. `test:ui` uses port 4399 and refuses to run if something else
 holds it, rather than testing the wrong server (`TEST_PORT` overrides).
+
+`test:hold` runs the real `scripts/apply.mjs --hold` through the real runner on the installed
+Chrome, headless, against a form served by the test itself under a strict content policy; the
+page plays the person (types what nothing knew, reads the drafts, presses Submit), the profile
+is Jane Doe's from `profile.example.json`, and Claude is the stand-in. It checks that nothing is
+sent by the script, that the application lands in the funnel only after the confirmation, what
+is kept from the form, and that the same questions come answered the second time. Offline,
+about 45 s, port 4398; without Chrome it skips. In `test:ui` the window is a stand-in
+(`tests/fake-fill.mjs`), so the page's side of "Apply" runs without one.
+
+`test:auto` gives the real `scripts/apply.mjs --auto` a dozen forms the same way (port 4397,
+about two minutes): one with nothing to decide goes and is recorded with its answers; a
+question nobody answered before, a rule's guess, a long answer, a tick box that is not about
+data, a CAPTCHA, a code by e-mail, LinkedIn and a page with one box do not; a form that
+vanishes without a word, or thanks beside a form still there, ends as "was it sent?". Which
+cards are tried at all (only a current "apply", never one with an attempt, one at a time, held
+while a form's fate is unknown) is checked in `test:ui` against the stand-in.
 
 **`test:ui` earns its keep.** It evaluates the script of [src/dashboard.html](../src/dashboard.html)
 as the server serves it — placeholders filled in — and drives the stacks, the card's
@@ -955,6 +983,10 @@ src/
   verdict.ts      Claude's verdict on a posting: `claude -p`, the queue, "Discuss with Claude"
   verdict-criteria.md  WHAT I WANT, in words: the brief Claude judges postings by. Edit this
   verdict-eval.ts the criteria against postings whose right answer is known ("Check")
+  apply-runner.ts "Apply": starts scripts/apply.mjs --hold for a card and follows what it says;
+                  "send by itself": starts --auto for one, and writes down what did not go
+  form-answers.ts what I typed into forms: what is kept, how it comes back, what never is
+  form-drafts.ts  Claude's drafts for a form's open questions
   preferences.ts  "My terms": the floor, the offices, Polish, rules off, the memory window
   screening.ts    my screening rules: titles, Polish, age, the memory of my hides
   screen-context.ts  the screening context as the database has it (funnel, hides, Settings)
@@ -1086,16 +1118,105 @@ not seen in a dry run. They are thin wrappers over four scripts:
 | --- | --- |
 | `scripts/funnel.mjs` | CLI over the dashboard API: `search`, `screen [--commit]`, `dismiss`, `undismiss`, `add`, `applied`, `dismissed`, `stats`, `status`. `screen` writes nothing — the dashboard applies the rules on every read; `--commit` would make the hits permanent hides, written as `auto: <reason>` so they never count as the user's own |
 | `scripts/jobs-fetch.mjs` | Reads postings without a browser (board JSON APIs, LinkedIn guest API, stripped HTML, Chrome only for JS-only pages) and prints one line per job: work mode, stack, level, language/country constraints, ATS, form questions |
-| `scripts/apply.mjs` | Fills and submits one application with Playwright on the installed Chrome; records it via `POST /api/applications`; exit codes for missing answers, account walls, CAPTCHAs, e-mailed verification codes |
+| `scripts/apply.mjs` | Fills and submits one application with Playwright on the installed Chrome; records it via `POST /api/applications`; exit codes for missing answers, account walls, CAPTCHAs, e-mailed verification codes. With `--hold` it fills, submits nothing and leaves the window to me: the dashboard's "Apply". With `--auto` it sends with nobody reading the form, and only one with nothing in it to decide: the dashboard's "send by itself" |
 | `scripts/apply-batch.mjs` | Runs `apply.mjs` over a list, one result line per job. Dry runs unless `--submit`; no current Claude `apply`, pay under the floor or a role like one applied to is skipped with the reason (`--force` / `--accept-low-pay` per index); it passes `--pay`, `--contract` and `--office-ok` |
 
-**"Apply" in the dashboard fills no forms** (since 2026-10-26, at my request: the
-filled forms did not work out). It opens the posting in the browser — in the click, so no
-popup blocker stops it — and I apply there myself. The card stays as it was: **Add to funnel**
-records the application, `↓` walks on without a mark. From 2026-10-26 it also found whom to
-write to and drafted a LinkedIn note and a letter in the middle of the page (src/outreach.ts);
-that went on 2026-11-02, at my request, unused. Applications it noted keep their
-`outreach: <kind> <label>` line, shown in the drawer's "What went with the application".
+**"Apply" fills the form and leaves the sending to me** (since 2026-12-08, at my request:
+"I'm not thrilled to fill in all these endless forms"). The server starts
+`scripts/apply.mjs --hold` for the card ([src/apply-runner.ts](../src/apply-runner.ts)): the
+employer's form opens in a Chrome window of its own, the script fills what it has an answer
+for and presses nothing that sends. Each field is outlined by what happened to it — filled,
+a draft to read, left to me — and a badge in the corner counts them and steps through what
+is left. I finish the form, pass the CAPTCHA or type the e-mailed code if there is one, and
+press Submit. The page tells the script the moment a form is submitted; once that form is
+gone and the window says so in words it did not show before (a posting's own "thank you for
+your interest" does not count), the application is recorded in the funnel with `by=me` in
+its notes, the card is done and the window closes itself. The right column's **Form** box
+follows it: what was filled, what Claude is drafting, the questions left to me, how it ended.
+
+- **What it does not take** opens as the posting in the browser, as "Apply" did before, and
+  the box says why: LinkedIn (both of its routes need my login, which lives in my own
+  browser — the scripted profile was logged out on 2026-10-26), a board that takes
+  applications only on its own page (NoFluffJobs, Himalayas, a justjoin.it offer without
+  an employer link), a site that wants an account (Workday and the like, Jobicy, DOU), a
+  Hacker News comment, a page with no
+  form the script could fill, a fourth form while three are open. The search marks each
+  card (`fill`), so for the first three kinds the posting opens in the click itself.
+- **Each question once** ([src/form-answers.ts](../src/form-answers.ts)). When the form goes,
+  what I typed by hand — and the drafts I sent, corrected or not, and since 2026-12-08 a
+  question a rule answered that I read and sent as it was — is kept by question,
+  the company's name taken out of it. Next time a short fact or a choice is filled as it is,
+  a longer answer comes as a draft to read, and what I wrote to one company about itself
+  ("Why us?", a cover letter, any text naming the company) is never filled anywhere else: a
+  letter that greets one company must not reach another. Not kept at
+  all: who I am (profile.json says it), pay and dates, whether I applied before, consents,
+  demographic questions, codes and passwords (a password field is never even read), and a
+  label a form holds twice. **Settings → Forms** lists the kept answers, removes one, and
+  has the switch that turns the window off.
+- **Claude drafts the open questions** ([src/form-drafts.ts](../src/form-drafts.ts)): the
+  required ones nothing answered go to one headless `claude -p` run (no tools, the
+  employer's text marked as such), with the CV, profile.json and my earlier long answers as
+  samples; at most four sentences, facts from the CV only, an option word for word, empty
+  where there is no honest answer. A draft lands a few seconds after the window is handed
+  over, only in a field still empty, and is outlined as one.
+- **Submit pressed and no confirmation seen** (the window was closed first, or the site
+  confirms in a way the script does not know): the run ends as `unsure`, nothing is
+  recorded, and the card asks "Was it sent?" — one click either way. A window closed
+  without sending leaves the card as it was.
+- Three windows at most, each on its own Chrome profile (`~/.job-hunt/chrome-profile-fill-1…3`),
+  so a window keeps the cookies an ATS gave it last time and never shares a profile with
+  the skills' runs. `JOBHUNT_FILL=0`, or the switch in Settings → Forms, brings the old
+  "Apply" back: the posting in the browser and nothing else.
+
+**"Send by itself"** (2026-12-08; **Settings → Forms**, off unless switched on). I asked for
+"let it send everything that more or less fits, and leave me what it cannot fill in". It
+does less than that on purpose: a form that goes out unread can carry a letter greeting
+another company or a wrong answer to a screening question, and the number of forms sent is
+not what is missing. So the dashboard sends a form with nobody reading it
+only where there is nothing to decide, and everything else waits for me, filled in.
+
+- **Which cards** (dashboard.ts `autoCandidates`): Claude's verdict is `apply` under the
+  current criteria and I have not marked it wrong ("Check" cards are never sent); the
+  posting is on the Search tab; its form is one the window can reach; its pay is not under
+  my floor; I have not applied to that company before; and nothing has tried its form yet —
+  no earlier unattended run, no skill, and not me: a form I opened in a window and left is
+  written down (`attempts.by = 'me'`), and that card is never sent behind my back.
+- **Which forms** (`scripts/apply.mjs --auto`): every required field has an answer that is
+  a fact. A named field ("Phone", "City", "Expected salary") is filled from profile.json by
+  the usual rules. A question somebody wrote ("Have you used React in production?") is
+  answered only the way I answered that very question on a form I sent myself — the rules
+  key on a word ("have you used" picks No), which is fine under my eyes and nowhere else.
+  The exceptions are answers that do not depend on the wording: who I am and where, pay
+  and notice, whether I applied here before (the funnel knows), where I heard of the job,
+  and "prefer not to say" to a demographic question. A box for a long answer takes my own
+  earlier answer word for word or nothing; Claude's drafts are not used; a tick box is
+  ticked only as a consent about my data or the site's terms.
+- **What stops it**: a CAPTCHA (before Submit or after), an account wall, LinkedIn, a board
+  with its own form, and Greenhouse altogether — it e-mails a code to a script's
+  application, and pressing Submit only to stop there would send me a code for nothing.
+- **What counts as sent**: the page saying so in words it did not show before Submit. A form
+  that goes away without them, thanks beside a form that is still there, or a run that dies
+  after pressing Submit ends as `unsure`: the card asks "Was it sent?", and nothing else is
+  sent until I answer — a second form into the same silence would be a second question.
+- **The pace**: one form at a time, a pause between two, 15 a day at most, and each card
+  once: there are no retries.
+- **The record**: an application sent this way has `by=auto` in its notes and the answers
+  that went (`applications.sent_answers`; the drawer lists them). A form that did not go is
+  an attempt by `auto` with what stopped it and the questions left (`attempts.missing`): the
+  card's **Form** box and "Needs you" show them, and "Apply" opens that form in a window
+  with everything else filled in. What I send from there is my answer the next time, so
+  the same question stops fewer forms as I go.
+- It runs headless on a Chrome profile of its own (`~/.job-hunt/chrome-profile-auto`). On
+  real employers' forms it is unproven as I write this: the tests send to forms of their
+  own, and the first real ones are worth reading in the funnel one by one.
+
+Before that, from 2026-10-26, "Apply" filled no forms at all (the forms the script sent on
+its own had not worked out: 18 attempts in two days ended on an open question, a CAPTCHA
+or an e-mailed code — exactly the parts that are now simply mine). From 2026-10-26 it also
+found whom to write to and drafted a LinkedIn note and a letter in the middle of the page
+(src/outreach.ts); that went on 2026-11-02, at my request, unused. Applications it noted
+keep their `outreach: <kind> <label>` line, shown in the drawer's "What went with the
+application".
 
 **A board's posting is not the employer's form**, and `apply.mjs` asks the board first.
 justjoin.it renders each offer's `applyUrl` into its page: the employer's form (traffit,
@@ -1119,7 +1240,8 @@ leaves the answers exactly as they were. The "Discuss" brief carries the same ru
 
 Facts the forms ask for live in `.claude/skills/job-apply/profile.json`. Chrome
 profiles: `~/.job-hunt/chrome-profile` (LinkedIn, log in once with
-`node scripts/apply.mjs --login`) and `~/.job-hunt/chrome-profile-ats` (all
-other boards). The scripts never create accounts, never type passwords, never
+`node scripts/apply.mjs --login`), `~/.job-hunt/chrome-profile-ats` (all
+other boards), `~/.job-hunt/chrome-profile-fill-1…3` (the windows "Apply" opens) and
+`~/.job-hunt/chrome-profile-auto` (forms sent unattended). The scripts never create accounts, never type passwords, never
 solve CAPTCHAs and never read verification codes from the mailbox — those
 steps are handed back to you.

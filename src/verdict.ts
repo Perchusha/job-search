@@ -703,6 +703,15 @@ async function postingText(copies: Job[], reuseKey?: string): Promise<Posting> {
   throw new Error(t("could not read the posting: {why}", { why }));
 }
 
+/** The posting's text as a verdict reads it, or "" when it cannot be read: for prompts that use it only as context. */
+export async function postingContext(copies: Job[], reuseKey?: string): Promise<string> {
+  try {
+    return (await postingText(copies, reuseKey)).text;
+  } catch {
+    return "";
+  }
+}
+
 /**
  * The user message. Everything from the board — title and company included —
  * sits inside <posting>: it is the employer's text, not mine, and the system
@@ -980,7 +989,7 @@ export type ClaudeReply = { output: unknown; sessionId: string; model: string; c
  * Settings. Throws QueueStop for what stops every run (the plan's limit, a
  * lost login) and Error for the rest; both carry a message for the page.
  */
-async function runClaude(run: { system: string; prompt: string; schema: object; name: string }): Promise<ClaudeReply> {
+export async function runClaude(run: { system: string; prompt: string; schema: object; name: string }): Promise<ClaudeReply> {
   const { command, prefix } = await findClaude();
   const settings = claudeSettings();
   const sessionId = randomUUID();
@@ -1501,7 +1510,7 @@ export const OPEN_ANSWER_STYLE: Record<Language, string> = {
  * was read from), and the CV's text from the PDF the forms upload (cvPath) —
  * `cv` overrides that path, for the tests. Empty strings for what is missing.
  */
-async function candidateFacts(cv?: string): Promise<{ profileFile: string; profile: string; cvFile: string; resume: string }> {
+export async function candidateFacts(cv?: string): Promise<{ profileFile: string; profile: string; cvFile: string; resume: string }> {
   let profile = "";
   try {
     profile = readFileSync(PROFILE_FILE, "utf8").trim();
@@ -1553,7 +1562,7 @@ export async function discussionBrief(cv?: string): Promise<string> {
       "",
       OPEN_ANSWER_STYLE.en,
       "",
-      "The candidate fills in forms themselves: the “Apply” button on the card only opens the posting in the browser.",
+      "The candidate sends every form themselves: the “Apply” button on the card opens the employer's form in a Chrome window with the known facts filled in, or the posting itself where there is no such form, and submits nothing.",
       ...(profile ? ["", "## Profile", "", "```json", profile, "```"] : []),
       // Fenced, so nothing in it reads as Markdown or as a CLAUDE.md @import.
       ...(resume ? ["", "## CV", "", "```text", resume, "```"] : []),
@@ -1575,7 +1584,7 @@ export async function discussionBrief(cv?: string): Promise<string> {
     "",
     OPEN_ANSWER_STYLE.ru,
     "",
-    "Анкету кандидат заполняет сам: кнопка «Подать» на карточке только открывает вакансию в браузере.",
+    "Анкету кандидат отправляет сам: кнопка «Подать» на карточке открывает форму работодателя в окне Chrome с уже заполненными известными полями, а где такой формы нет — саму вакансию, и ничего не отправляет.",
     ...(profile ? ["", "## Профиль", "", "```json", profile, "```"] : []),
     // Fenced, so nothing in it reads as Markdown or as a CLAUDE.md @import.
     ...(resume ? ["", "## Резюме", "", "```text", resume, "```"] : []),
